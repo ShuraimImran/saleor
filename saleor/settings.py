@@ -177,6 +177,13 @@ user_email_config = dj_email_url.parse(os.environ.get("USER_EMAIL_URL", ""))
 USER_EMAIL_HOST_USER: str = user_email_config.get("EMAIL_HOST_USER") or ""
 USER_EMAIL_HOST_PASSWORD: str = user_email_config.get("EMAIL_HOST_PASSWORD") or ""
 USER_EMAIL_HOST: str = user_email_config.get("EMAIL_HOST") or ""
+
+# FedEx API configuration
+FEDEX_CLIENT_ID = os.environ.get("FEDEX_CLIENT_ID")
+FEDEX_CLIENT_SECRET = os.environ.get("FEDEX_CLIENT_SECRET")
+FEDEX_ACCOUNT_NUMBER = os.environ.get("FEDEX_ACCOUNT_NUMBER")
+FEDEX_ORIGIN_POSTAL_CODE = os.environ.get("FEDEX_ORIGIN_POSTAL_CODE")
+FEDEX_ORIGIN_COUNTRY_CODE = os.environ.get("FEDEX_ORIGIN_COUNTRY_CODE")
 USER_EMAIL_PORT: str = str(user_email_config.get("EMAIL_PORT") or "")
 
 USER_EMAIL_USE_TLS: bool = user_email_config.get("EMAIL_USE_TLS", False)
@@ -859,6 +866,9 @@ BUILTIN_PLUGINS = [
     "saleor.plugins.admin_email.plugin.AdminEmailPlugin",
     "saleor.plugins.sendgrid.plugin.DeprecatedSendgridEmailPlugin",
     "saleor.plugins.openid_connect.plugin.OpenIDConnectPlugin",
+    "saleor.plugins.fedex_shipping.plugin.FedExShippingPlugin",
+    "saleor.plugins.ups_shipping.plugin.UPSShippingPlugin",
+    "saleor.payment.gateways.authorize_net.plugin.AuthorizeNetGatewayPlugin",
 ]
 
 # Plugin discovery

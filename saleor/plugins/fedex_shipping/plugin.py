@@ -1,0 +1,1236 @@
+import requests
+from decimal import Decimal
+from django.conf import settings
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from saleor.plugins.base_plugin import BasePlugin, ConfigurationTypeField
+from prices import Money
+from saleor.shipping.interface import ShippingMethodData
+import graphene
+
+import logging
+from typing import List, Dict, Any, Optional
+
+import base64
+import json
+
+logger = logging.getLogger(__name__)
+
+
+class FedExShippingPlugin(BasePlugin):
+    PLUGIN_ID = "plugin.fedex.shipping"
+    PLUGIN_NAME = "FedEx Shipping"
+    DEFAULT_ACTIVE = True
+    
+    DEFAULT_CONFIGURATION = [
+        {
+            "name": "client_id",
+            "value": "",
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx API Client ID",
+            "label": "Client ID",
+        },
+        {
+            "name": "client_secret",
+            "value": "",
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx API Client Secret",
+            "label": "Client Secret",
+        },
+        {
+            "name": "account_number",
+            "value": "",
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx Account Number",
+            "label": "Account Number",
+        },
+        {
+            "name": "origin_postal_code",
+            "value": "",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Origin postal/zip code for shipping calculations",
+            "label": "Origin Postal Code",
+        },
+        {
+            "name": "origin_country_code",
+            "value": "US",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Origin country code (e.g., US, CA)",
+            "label": "Origin Country Code",
+        },
+        {
+            "name": "use_production",
+            "value": False,
+            "type": ConfigurationTypeField.BOOLEAN,
+            "help_text": "Use FedEx production API (uncheck for sandbox)",
+            "label": "Use Production",
+        },
+    ]
+    
+    CONFIG_STRUCTURE = {
+        "client_id": {
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx API Client ID",
+            "label": "Client ID",
+        },
+        "client_secret": {
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx API Client Secret",
+            "label": "Client Secret",
+        },
+        "account_number": {
+            "type": ConfigurationTypeField.SECRET,
+            "help_text": "FedEx Account Number",
+            "label": "Account Number",
+        },
+        "origin_postal_code": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Origin postal/zip code for shipping calculations",
+            "label": "Origin Postal Code",
+        },
+        "origin_country_code": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Origin country code (e.g., US, CA)",
+            "label": "Origin Country Code",
+        },
+        "use_production": {
+            "name": "use_production",
+            "type": ConfigurationTypeField.BOOLEAN,
+            "help_text": "Use FedEx production API (uncheck for sandbox)",
+            "label": "Use Production",
+        },
+    }
+
+
+    
+    FEDEX_ONE_RATE_BOXES = {
+        'FEDEX_SMALL_BOX': {
+            'length': 31.1, 'width': 27.6, 'height': 3.8,
+            'max_weight_kg': 9.0, 'volume': 3303.7
+        },
+        'FEDEX_MEDIUM_BOX': {
+            'length': 33.7, 'width': 29.2, 'height': 6.0,
+            'max_weight_kg': 9.0, 'volume': 5905.0
+        },
+        'FEDEX_LARGE_BOX': {
+            'length': 45.2, 'width': 31.4, 'height': 7.6,
+            'max_weight_kg': 9.0, 'volume': 10796.3
+        },
+        'FEDEX_EXTRA_LARGE_BOX': {
+            'length': 40.0, 'width': 35.9, 'height': 15.2,
+            'max_weight_kg': 9.0, 'volume': 21814.4
+        }
+    }
+    
+    def __init__(self, *, configuration, active, channel=None, requestor_getter=None, db_config=None, allow_replica=True):
+        super().__init__(
+            configuration=configuration,
+            active=active,
+            channel=channel,
+            requestor_getter=requestor_getter,
+            db_config=db_config,
+            allow_replica=allow_replica
+        )
+        self.config_dict = {item["name"]: item["value"] for item in self.configuration}
+
+    def _get_config_value(self, key, fallback_setting=None):
+        """Get configuration value from plugin config or fallback to Django settings"""
+        config_value = self.config_dict.get(key, "")
+        if config_value:
+            return config_value
+        if fallback_setting:
+            return getattr(settings, fallback_setting, "")
+        return ""
+
+    @classmethod
+    def validate_plugin_configuration(cls, plugin_configuration, **kwargs):
+        """Validate if provided configuration is correct."""
+        configuration = {item["name"]: item["value"] for item in plugin_configuration.configuration}
+        
+        if not plugin_configuration.active:
+            return
+        
+        required_fields = ["client_id", "client_secret", "account_number", "origin_postal_code", "origin_country_code"]
+        missing_fields = []
+        
+        for r in required_fields:
+            if not (configuration.get(r) or getattr(settings, f"FEDEX_{r.upper()}", "")):
+                missing_fields.append(r)
+        if missing_fields:
+            raise ValidationError(
+                f"FedEx plugin missing_fields required config: {', '.join(missing_fields)}"
+            )
+
+    def _get_fedex_access_token(self):
+        cached_token = cache.get("fedex_access_token")
+        if cached_token:
+            return cached_token
+        
+        use_production = self._get_config_value('use_production', 'FEDEX_USE_PRODUCTION') == True
+        if use_production:
+            base_url = "https://apis.fedex.com/"
+        else:
+            base_url = "https://apis-sandbox.fedex.com/"
+        auth_url = f"{base_url}oauth/token"
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        data = {
+            'grant_type': 'client_credentials',
+            'client_id': self._get_config_value('client_id', 'FEDEX_CLIENT_ID'),
+            'client_secret': self._get_config_value('client_secret', 'FEDEX_CLIENT_SECRET'),
+        }
+
+        try:
+            response = requests.post(auth_url, headers=headers, data=data)
+            response.raise_for_status()
+            token_data = response.json()
+            access_token = token_data.get("access_token")
+            
+            if access_token:
+                cache.set("fedex_access_token", access_token, 3000)
+                
+            return access_token
+        except Exception as e:
+            logger.error(f"FedEx token error: {e}")
+            return None
+
+    
+    
+    def _fits_in_fedex_box(self, item: Dict, box_type: str) -> bool:
+        """Check if item fits in specified FedEx One Rate box"""
+        if box_type not in self.FEDEX_ONE_RATE_BOXES:
+            return False
+            
+        box = self.FEDEX_ONE_RATE_BOXES[box_type]
+        
+        if item['weight'] > box['max_weight_kg']:
+            return False
+        
+        item_dims = sorted([item['length'], item['width'], item['height']], reverse=True)
+        box_dims = sorted([box['length'], box['width'], box['height']], reverse=True)
+        
+        return all(item_dim <= box_dim for item_dim, box_dim in zip(item_dims, box_dims))
+    
+    def _find_best_fedex_box(self, item: Dict) -> Optional[str]:
+        """Find the smallest FedEx One Rate box that fits the item"""
+        suitable_boxes = []
+
+        for box_type in self.FEDEX_ONE_RATE_BOXES:
+            box_info = self.FEDEX_ONE_RATE_BOXES[box_type]
+            if self._fits_in_fedex_box(item, box_type):
+                suitable_boxes.append((box_type, box_info['volume']))
+
+        if not suitable_boxes:
+            return None
+
+        suitable_boxes.sort(key=lambda x: x[1])
+        return suitable_boxes[0][0]
+    
+    
+    def _package_items_smart(self, checkout) -> tuple[str, Dict]:
+        """Smart packaging algorithm that determines best packaging type and dimensions"""
+        if not checkout:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        items = []
+        total_weight_kg = 0.0
+
+        all_dimensions = self._get_all_variant_dimensions_bulk(checkout)
+
+        for line in checkout.lines.all():
+            variant = line.variant
+            quantity = int(line.quantity or 0)
+            if quantity <= 0:
+                continue
+
+        # --- weight normalization ---
+            variant_weight = line.variant.weight
+            if variant_weight:
+                if hasattr(variant_weight, "value"):
+                    weight_value = float(variant_weight.value)
+                    if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                        weight_value = weight_value / 1000.0
+                else:
+                    weight_value = float(variant_weight)
+                weight_kg = float(weight_value)
+            else:
+                weight_kg = 0.1
+
+            total_weight_kg += weight_kg * quantity
+
+            # --- dimensions fetch ---
+            dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
+
+            length_cm = dimensions_cm["length"] or 15.0
+            width_cm  = dimensions_cm["width"]  or 15.0
+            height_cm = dimensions_cm["height"] or 2.5
+
+            # === normalize per-item orientation so L ≥ W ≥ H (matches UPS logic) ===
+            length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
+            item = {
+                "length": length_cm,
+                "width":  width_cm,
+                "height": height_cm,
+                "weight": weight_kg,
+                "quantity": quantity,
+                "variant_id": variant.id,
+            }
+            items.append(item)
+
+
+
+        # --- FedEx One Rate path (uses normalized items) ---
+        if total_weight_kg <= 22.6796:  # ~50 lb
+            logger.info(f"✅ Weight {total_weight_kg:.2f} kg qualifies for FedEx One Rate")
+
+            combined_length = 0.0
+            combined_width  = 0.0
+            combined_height = 0.0
+            combined_weight = 0.0
+
+            for it in items:
+                q = it["quantity"]
+                combined_length = max(combined_length, it["length"])
+                combined_width  = max(combined_width,  it["width"])
+                combined_height += it["height"] * q
+                combined_weight += it["weight"] * q
+
+            combined_item = {
+                "length": combined_length,
+                "width": combined_width,
+                "height": combined_height,
+                "weight": combined_weight,
+            }
+
+            best_box_type = self._find_best_fedex_box(combined_item)
+            if best_box_type:
+                box_info = self.FEDEX_ONE_RATE_BOXES[best_box_type]
+                return best_box_type, {
+                    "length": int(box_info["length"]),
+                    "width":  int(box_info["width"]),
+                    "height": int(box_info["height"]),
+                    "units": "CM",
+                }
+
+        # --- Fallback: YOUR_PACKAGING with normalized aggregation (max L/W, sum H) ---
+
+        total_length = 0.0
+        total_width  = 0.0
+        total_height = 0.0
+
+        for it in items:
+            q = it["quantity"]
+            total_length = max(total_length, it["length"])
+            total_width  = max(total_width,  it["width"])
+            total_height += it["height"] * q
+
+        if total_length == 0 or total_width == 0 or total_height == 0:
+            logger.info("Using default dimensions for YOUR_PACKAGING")
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # ceil to whole cm and clamp to FedEx max 108 in (274 cm)
+        from math import ceil
+        final_length = max(15, min(274, int(ceil(total_length))))
+        final_width  = max(15, min(274, int(ceil(total_width))))
+        final_height = max(3,  min(274, int(ceil(total_height))))
+
+
+        return "YOUR_PACKAGING", {
+            "length": final_length,
+            "width":  final_width,
+            "height": final_height,
+            "units": "CM",
+        }
+
+
+    def _convert_inches_to_cm(self, inches_value):
+        """Convert inches to centimeters (1 inch = 2.54 cm)"""
+        if not inches_value:
+            return 0.0
+        try:
+            return float(inches_value) * 2.54
+        except (ValueError, TypeError):
+            return 0.0
+
+    def _get_all_variant_dimensions_bulk(self, checkout):
+        """Get dimensions for all variants in checkout with optimized queries"""
+        variants = [line.variant for line in checkout.lines.all()]
+        
+        if not variants:
+            return {}
+        
+        attribute_map = {'length_in', 'width_in', 'height_in'}
+        
+        variants_with_attrs = type(variants[0]).objects.filter(
+            id__in=[v.id for v in variants]
+        ).prefetch_related(
+            'attributes__assignment__attribute',
+            'attributes__values'
+        )
+        
+        variant_dimensions = {}
+        for variant in variants_with_attrs:
+            dimensions = {'length': 0.0, 'width': 0.0, 'height': 0.0}
+            
+            for attr in variant.attributes.all():
+                slug = attr.assignment.attribute.slug
+                if slug in attribute_map:
+                    value = attr.values.first()
+                    if value and value.name:
+                        try:
+                            dim_name = slug.replace('_in', '')
+                            inches_value = float(value.name)
+                            dimensions[dim_name] = self._convert_inches_to_cm(inches_value)
+                        except (ValueError, TypeError):
+                            pass
+            
+            variant_dimensions[variant.id] = dimensions
+        
+        return variant_dimensions
+
+    def _get_all_variant_dimensions_bulk_for_order(self, order):
+        """Get dimensions for all variants in order with optimized queries"""
+        variants = [line.variant for line in order.lines.all()]
+
+        if not variants:
+            return {}
+
+        attribute_map = {'length_in', 'width_in', 'height_in'}
+
+        variants_with_attrs = type(variants[0]).objects.filter(
+            id__in=[v.id for v in variants]
+        ).prefetch_related(
+            'attributes__assignment__attribute',
+            'attributes__values'
+        )
+
+        variant_dimensions = {}
+        for variant in variants_with_attrs:
+            dimensions = {'length': 0.0, 'width': 0.0, 'height': 0.0}
+
+            for attr in variant.attributes.all():
+                slug = attr.assignment.attribute.slug
+                if slug in attribute_map:
+                    value = attr.values.first()
+                    if value and value.name:
+                        try:
+                            dim_name = slug.replace('_in', '')
+                            inches_value = float(value.name)
+                            dimensions[dim_name] = self._convert_inches_to_cm(inches_value)
+                        except (ValueError, TypeError):
+                            pass
+
+            variant_dimensions[variant.id] = dimensions
+
+        return variant_dimensions
+
+    def _package_items_smart_for_order(self, order) -> tuple[str, Dict]:
+        """Smart packaging algorithm for orders (same logic as checkout)"""
+        if not order:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        items = []
+        total_weight_kg = 0.0
+
+        all_dimensions = self._get_all_variant_dimensions_bulk_for_order(order)
+
+        for line in order.lines.all():
+            variant = line.variant
+            quantity = int(line.quantity or 0)
+            if quantity <= 0:
+                continue
+
+            # Weight normalization
+            variant_weight = variant.weight
+            if variant_weight:
+                if hasattr(variant_weight, "value"):
+                    weight_value = float(variant_weight.value)
+                    if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                        weight_value = weight_value / 1000.0
+                else:
+                    weight_value = float(variant_weight)
+                weight_kg = float(weight_value)
+            else:
+                weight_kg = 0.1
+
+            total_weight_kg += weight_kg * quantity
+
+            # Dimensions fetch
+            dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
+
+            length_cm = dimensions_cm["length"] or 15.0
+            width_cm  = dimensions_cm["width"]  or 15.0
+            height_cm = dimensions_cm["height"] or 2.5
+
+            # Normalize per-item orientation so L ≥ W ≥ H
+            length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
+            item = {
+                "length": length_cm,
+                "width":  width_cm,
+                "height": height_cm,
+                "weight": weight_kg,
+                "quantity": quantity,
+                "variant_id": variant.id,
+            }
+            items.append(item)
+
+
+
+        # FedEx One Rate path
+        if total_weight_kg <= 22.6796:  # ~50 lb
+            logger.info(f"✅ Weight {total_weight_kg:.2f} kg qualifies for FedEx One Rate")
+
+            combined_length = 0.0
+            combined_width  = 0.0
+            combined_height = 0.0
+            combined_weight = 0.0
+
+            for it in items:
+                q = it["quantity"]
+                combined_length = max(combined_length, it["length"])
+                combined_width  = max(combined_width,  it["width"])
+                combined_height += it["height"] * q
+                combined_weight += it["weight"] * q
+
+            combined_item = {
+                "length": combined_length,
+                "width": combined_width,
+                "height": combined_height,
+                "weight": combined_weight,
+            }
+
+            best_box_type = self._find_best_fedex_box(combined_item)
+            if best_box_type:
+                box_info = self.FEDEX_ONE_RATE_BOXES[best_box_type]
+                return best_box_type, {
+                    "length": int(box_info["length"]),
+                    "width":  int(box_info["width"]),
+                    "height": int(box_info["height"]),
+                    "units": "CM",
+                }
+
+        # Fallback: YOUR_PACKAGING with normalized aggregation
+        total_length = 0.0
+        total_width  = 0.0
+        total_height = 0.0
+
+        for it in items:
+            q = it["quantity"]
+            total_length = max(total_length, it["length"])
+            total_width  = max(total_width,  it["width"])
+            total_height += it["height"] * q
+
+        if total_length == 0 or total_width == 0 or total_height == 0:
+            logger.info("Using default dimensions for YOUR_PACKAGING")
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # Ceil to whole cm and clamp to FedEx max 108 in (274 cm)
+        from math import ceil
+        final_length = max(15, min(274, int(ceil(total_length))))
+        final_width  = max(15, min(274, int(ceil(total_width))))
+        final_height = max(3,  min(274, int(ceil(total_height))))
+
+
+        return "YOUR_PACKAGING", {
+            "length": final_length,
+            "width":  final_width,
+            "height": final_height,
+            "units": "CM",
+        }
+
+    
+    def _get_all_fedex_rates(self, address, weight_kg, checkout=None):
+        """Get all available FedEx shipping rates in a single API call"""
+        token = self._get_fedex_access_token()
+        if not token:
+            logger.error("No FedEx access token available\n")
+            return []
+
+        recipient_address = {
+            "postalCode": address.postal_code,
+            "countryCode": address.country.code,
+        }
+        
+        if address.city:
+            recipient_address["city"] = address.city
+        if address.country_area:
+            recipient_address["stateOrProvinceCode"] = address.country_area
+        if address.street_address_1:
+            recipient_address["streetLines"] = [address.street_address_1]
+            if address.street_address_2:
+                recipient_address["streetLines"].append(address.street_address_2)
+        
+        recipient_address["residential"] = True
+        shipper_address = {
+            "postalCode": self._get_config_value('origin_postal_code', 'FEDEX_ORIGIN_POSTAL_CODE'),
+            "countryCode": self._get_config_value('origin_country_code', 'FEDEX_ORIGIN_COUNTRY_CODE'),
+        }
+        
+        packaging_type, package_dimensions = self._package_items_smart(checkout)
+        
+        package_item = {
+            "weight": {
+                "units": "KG",
+                "value": float(weight_kg),
+            }
+        }
+        
+        if packaging_type not in self.FEDEX_ONE_RATE_BOXES:
+            package_item["dimensions"] = package_dimensions
+        
+        payload = {
+            "accountNumber": {"value": self._get_config_value('account_number', 'FEDEX_ACCOUNT_NUMBER')},
+            "requestedShipment": {
+                "shipper": {
+                    "address": shipper_address
+                },
+                "recipient": {
+                    "address": recipient_address 
+                },
+                "pickupType": "USE_SCHEDULED_PICKUP",
+                "rateRequestType": ["LIST", "ACCOUNT"],
+                "requestedPackageLineItems": [package_item],
+                "packagingType": packaging_type,
+                "rateRequestControlParameters": {"returnTransitTimes": True}
+            },
+        }
+        
+        if packaging_type in self.FEDEX_ONE_RATE_BOXES:
+            payload["requestedShipment"]["specialServicesRequested"] = {
+                "specialServiceTypes": ["FEDEX_ONE_RATE"]
+            }
+        
+        origin_country = self._get_config_value('origin_country_code', 'FEDEX_ORIGIN_COUNTRY_CODE')
+        dest_country = address.country.code
+        if origin_country != dest_country:
+            payload["requestedShipment"]["customsClearanceDetail"] = {
+                "commercialInvoice": {
+                    "shipmentPurpose": "SOLD"
+                },
+                "dutiesPayment": {
+                    "paymentType": "SENDER"
+                }
+            }
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-locale": "en_US",
+            "Authorization": f"Bearer {token}",
+        }
+
+        try:
+            use_production = self._get_config_value('use_production', 'FEDEX_USE_PRODUCTION') == True
+            if use_production:
+                base_url = "https://apis.fedex.com/"
+            else:
+                base_url = "https://apis-sandbox.fedex.com/"
+            request_url = f"{base_url}rate/v1/rates/quotes"
+            response = requests.post(
+                request_url,
+                json=payload,
+                headers=headers,
+                timeout=60,  
+            )
+            response.raise_for_status()
+            data = response.json()
+
+            available_services = []
+            if "output" in data and "rateReplyDetails" in data["output"]:
+                for detail in data["output"]["rateReplyDetails"]:
+                    service_type = detail["serviceType"]
+                    service_name = detail.get("serviceName", f"FedEx {service_type}") 
+                    shipment = detail["ratedShipmentDetails"][0]
+                    amount = Decimal(shipment["totalNetCharge"])
+                    currency = shipment["currency"]
+                    
+                    available_services.append({
+                        "service_type": service_type,
+                        "service_name": service_name,
+                        "rate": Money(amount, currency)
+                    })
+            
+            return available_services
+
+        except Exception:
+            return []
+
+    def _parse_service_from_method_id(self, method_id: str) -> str:
+        """
+        Accepts:
+          - GraphQL global id (for 'app', e.g., 'plugin.fedex.shipping:fedex_ground' etc.)
+          - 'plugin.fedex.shipping:FEDEX_GROUND'
+          - 'FEDEX_GROUND'
+        Returns the upper-cased FedEx service type (e.g., 'FEDEX_GROUND').
+        """
+        try:
+            _type, raw = graphene.Node.from_global_id(method_id)
+            method_id = raw
+        except Exception:
+            pass
+        svc = method_id.split(":", 1)[-1]
+        return svc.upper()
+
+    def _get_cache_key(self, checkout_or_order):
+        """Get cache key using checkout token"""
+        if hasattr(checkout_or_order, 'token'):
+            return f"fedex_snapshot_{checkout_or_order.token}"
+        elif hasattr(checkout_or_order, 'checkout_token'):
+            return f"fedex_snapshot_{checkout_or_order.checkout_token}"
+        return None
+
+    def _cache_rate_snapshot(
+        self,
+        checkout,
+        packaging_type: str,
+        package_dimensions: Dict[str, Any],
+        total_weight_kg: float,
+        rates: List[Dict[str, Any]],
+    ) -> None:
+        """Store snapshot using checkout token as key"""
+        cache_key = self._get_cache_key(checkout)
+        if not cache_key:
+            return
+
+        by_code = {
+            r["service_type"]: {
+                "service_name": r["service_name"],
+                "amount": str(r["rate"].amount),
+                "currency": str(r["rate"].currency),
+            }
+            for r in rates
+        }
+        snapshot = {
+            "packaging_type": packaging_type,
+            "dims_cm": package_dimensions if packaging_type not in self.FEDEX_ONE_RATE_BOXES else None,
+            "total_weight_kg": float(total_weight_kg),
+            "rates_by_service": by_code,
+            "is_fedex_one_rate": packaging_type in self.FEDEX_ONE_RATE_BOXES,
+        }
+
+        # Store in cache for 15 minutes
+        cache.set(cache_key, snapshot, timeout=15 * 60)
+
+    def _load_snapshot_from_order(self, order) -> Optional[Dict[str, Any]]:
+        """Load snapshot from cache using checkout token"""
+        cache_key = self._get_cache_key(order)
+        if cache_key:
+            return cache.get(cache_key)
+        return None
+
+    def _fedex_ship(
+        self,
+        order,
+        service_type: str,
+        packaging_type: str,
+        dims_cm: Optional[Dict[str, Any]],
+        total_weight_kg: float,
+        is_fedex_one_rate: bool = False,
+        label_format: str = "PNG",
+    ) -> Dict[str, Any]:
+        token = self._get_fedex_access_token()
+        if not token:
+            raise RuntimeError("FedEx OAuth token unavailable")
+
+        use_production = self._get_config_value("use_production", "FEDEX_USE_PRODUCTION") is True
+        base_url = "https://apis.fedex.com/" if use_production else "https://apis-sandbox.fedex.com/"
+        url = f"{base_url}ship/v1/shipments"
+
+        # --- shipper from plugin config (contact + address) OR warehouse if available ---
+        shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+        
+        if shipper_from_warehouse:
+            logger.info("Using warehouse information for shipper details")
+            shipper = shipper_from_warehouse
+
+        # --- recipient from order ---
+        to = order.shipping_address
+        recip_streets = [s for s in [to.street_address_1, to.street_address_2] if s]
+        recipient = {
+            "contact": {
+                "personName": f"{to.first_name or ''} {to.last_name or ''}".strip() or (getattr(order, "user_email", "") or "Recipient"),
+                "phoneNumber": str(getattr(to, "phone", "")) if getattr(to, "phone", None) else None,
+                "companyName": getattr(to, "company_name", None) or None,
+                "emailAddress": getattr(order, "user_email", None) or None,
+            },
+            "address": {
+                "streetLines": recip_streets[:3] or None,
+                "city": to.city,
+                "stateOrProvinceCode": to.country_area or None,
+                "postalCode": to.postal_code,
+                "countryCode": to.country.code,
+                "residential": True,
+            },
+        }
+
+        # --- package (convert to inches and pounds for FedEx Ship API) ---
+        weight_lb = float(max(0.1, float(total_weight_kg))) * 2.20462  # kg to lb
+
+        # For FedEx One Rate, don't include package details in requestedPackageLineItems
+        if is_fedex_one_rate:
+            pkg = None
+        else:
+            pkg = {
+                "weight": {"units": "LB", "value": weight_lb},
+            }
+            if dims_cm:
+                # Convert cm to inches (1 cm = 0.393701 in)
+                pkg["dimensions"] = {
+                    "length": int(dims_cm["length"] * 0.393701),
+                    "width": int(dims_cm["width"] * 0.393701),
+                    "height": int(dims_cm["height"] * 0.393701),
+                    "units": "IN",
+                }
+
+        payload = {
+            "labelResponseOptions": "LABEL",
+            "accountNumber": {"value": self._get_config_value("account_number", "FEDEX_ACCOUNT_NUMBER")},
+            "requestedShipment": {
+                "shipper": {"address": shipper["address"], "contact": shipper["contact"]},
+                "recipients": [{"address": recipient["address"], "contact": recipient["contact"]}],
+                "serviceType": service_type,
+                "packagingType": packaging_type,
+                "pickupType": "USE_SCHEDULED_PICKUP",
+                "shippingChargesPayment": {"paymentType": "SENDER"},
+                "labelSpecification": {
+                    "labelFormatType": "COMMON2D",
+                    "imageType": label_format.upper(),
+                    "labelStockType": "PAPER_4X6",
+                },
+            },
+        }
+
+        # Add package line items only for non-One Rate shipments
+        if not is_fedex_one_rate and pkg:
+            payload["requestedShipment"]["requestedPackageLineItems"] = [pkg]
+
+        # Add special services for FedEx One Rate
+        if is_fedex_one_rate:
+            payload["requestedShipment"]["shipmentSpecialServices"] = {
+                "specialServiceTypes": ["FEDEX_ONE_RATE"]
+            }
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-locale": "en_US",
+            "Authorization": f"Bearer {token}",
+        }
+        
+        logger.info(f"FedEx Ship API payload: {json.dumps(payload, indent=2, default=str)}")
+
+        resp = requests.post(url, headers=headers, json=payload, timeout=60)
+        try:
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError:
+            raise
+
+        data = resp.json()
+        out = data.get("output") or {}
+        txs = out.get("transactionShipments") or []
+        if isinstance(txs, dict):
+            txs = [txs]
+
+        labels, trackings, shipment_id = [], [], None
+        if txs:
+            t0 = txs[0]
+            shipment_id = t0.get("masterTrackingNumber") or t0.get("shipmentId") or t0.get("trackingNumber")
+            pieces = t0.get("pieceResponses") or []
+            if isinstance(pieces, dict):
+                pieces = [pieces]
+            for p in pieces:
+                tn = p.get("trackingNumber")
+                if tn:
+                    trackings.append(tn)
+                for d in (p.get("packageDocuments") or []):
+                    img_b64 = d.get("encodedLabel")
+                    if img_b64:
+                        try:
+                            labels.append({"tracking": tn, "bytes": base64.b64decode(img_b64), "format": label_format.upper()})
+                        except Exception:
+                            pass
+                    url = d.get("url")
+                    if url:
+                        labels.append({"tracking": tn, "url": url})
+
+        return {"shipment_id": shipment_id, "tracking_numbers": trackings, "labels": labels}
+
+
+    def create_shipment(
+        self,
+        order,
+        selected_method_id: str,
+        label_format: str = "PNG",
+        snapshot_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Create a FedEx shipment/label using the stored rate snapshot or order data.
+        selected_method_id: the id you returned in get_shipping_methods_for_checkout (global id OK)
+        label_format: "PNG" | "PDF" | "ZPL" (as supported by your FedEx account)
+        snapshot_override: set to bypass metadata/cache lookup if you want
+        """
+        service_type = self._parse_service_from_method_id(selected_method_id)
+        snap = snapshot_override or self._load_snapshot_from_order(order)
+        
+        if not snap:
+            snap = self._create_snapshot_from_order(order)
+            if not snap:
+                raise RuntimeError(
+                    "FedEx rate snapshot not found and could not be created from order data. "
+                    "Unable to determine shipping details for FedEx shipment."
+                )
+
+        packaging_type = snap.get("packaging_type") or "YOUR_PACKAGING"
+        dims_cm = snap.get("dims_cm")
+        total_weight_kg = float(snap.get("total_weight_kg", 0.1))
+        is_fedex_one_rate = snap.get("is_fedex_one_rate", False)
+
+        # proceed with Ship API
+        return self._fedex_ship(order, service_type, packaging_type, dims_cm, total_weight_kg, is_fedex_one_rate, label_format)
+
+    def _create_snapshot_from_order(self, order) -> Optional[Dict[str, Any]]:
+        """Create a shipping snapshot from order data using same logic as checkout"""
+        try:
+            packaging_type, package_dimensions = self._package_items_smart_for_order(order)
+
+            # Calculate total weight
+            total_weight_kg = 0.0
+            for line in order.lines.all():
+                variant = line.variant
+                quantity = line.quantity
+
+                variant_weight = variant.weight
+                if variant_weight:
+                    if hasattr(variant_weight, "value"):
+                        weight_value = float(variant_weight.value)
+                        if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                            weight_value = weight_value / 1000.0
+                    else:
+                        weight_value = float(variant_weight)
+                    weight_kg = float(weight_value)
+                else:
+                    weight_kg = 0.1
+
+                total_weight_kg += weight_kg * quantity
+
+            total_weight_kg = max(total_weight_kg, 0.1)
+
+            snapshot = {
+                "packaging_type": packaging_type,
+                "dims_cm": package_dimensions if packaging_type not in self.FEDEX_ONE_RATE_BOXES else None,
+                "total_weight_kg": total_weight_kg,
+                "is_fedex_one_rate": packaging_type in self.FEDEX_ONE_RATE_BOXES,
+            }
+
+            return snapshot
+
+        except Exception:
+            return None
+
+    def get_shipping_methods_for_checkout(self, checkout, previous_value):
+        address = checkout.shipping_address
+        if not address:
+            return previous_value or []
+
+        weight = 0
+        for line in checkout.lines.all():
+            variant = line.variant
+            quantity = line.quantity
+            variant_weight = line.variant.weight
+            
+            
+            if variant_weight:
+                if hasattr(variant_weight, 'value'):
+                    weight_value = float(variant_weight.value)
+                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
+                        weight_value = weight_value / 1000
+                else:
+                    weight_value = float(variant_weight)
+                
+                weight += quantity * weight_value
+        
+        weight = max(weight, 0.1)
+        available_services = self._get_all_fedex_rates(address, weight, checkout)
+        
+        fedex_methods = []
+        for service in available_services:
+            service_type = service["service_type"]
+            service_name = service["service_name"]
+            rate = service["rate"]
+            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+
+            
+            fedex_methods.append(
+                ShippingMethodData(
+                    id=external_id,
+                    name=service_name,
+                    price=rate,
+                )
+            )
+
+        # Store snapshot for later shipment creation
+        try:
+            packaging_type, package_dimensions = self._package_items_smart(checkout)
+            self._cache_rate_snapshot(
+                checkout=checkout,
+                packaging_type=packaging_type,
+                package_dimensions=package_dimensions,
+                total_weight_kg=float(weight),
+                rates=[
+                    {"service_type": s["service_type"], "service_name": s["service_name"], "rate": s["rate"]}
+                    for s in available_services
+                ],
+            )
+        except Exception:
+            pass
+
+
+        return (previous_value or []) + fedex_methods
+
+
+    def _get_selected_method_id_from_order(self, order) -> Optional[str]:
+        """Get shipping method identifier from order - try method ID first, then fall back to shipping method name"""
+        sel = None
+        try:
+            # First try to get from metadata (traditional approach)
+            if hasattr(order, "get_metadata"):
+                sel = (order.get_metadata() or {}).get("selected_shipping_method_id") or sel
+            if hasattr(order, "get_private_metadata"):
+                sel = (order.get_private_metadata() or {}).get("selected_shipping_method_id") or sel
+            
+            # If no method ID found, try to use shipping_method_name from order
+            if not sel and hasattr(order, 'shipping_method_name') and order.shipping_method_name:
+                logger.info(f"No method ID found, attempting to derive from shipping_method_name: {order.shipping_method_name}")
+                # Convert shipping method name to FedEx service type
+                fedex_service = self._map_shipping_name_to_fedex_service(order.shipping_method_name)
+                if fedex_service:
+                    sel = f"{self.PLUGIN_ID}:{fedex_service}"
+                    logger.info(f"Mapped shipping method name '{order.shipping_method_name}' to service ID: {sel}")
+                    
+        except Exception as e:
+            logger.error(f"Error getting selected method ID from order: {e}")
+            
+        return sel
+
+    def _map_shipping_name_to_fedex_service(self, shipping_name: str) -> Optional[str]:
+        """Map shipping method name to FedEx service type by normalizing the name"""
+        if not shipping_name:
+            return None
+            
+        # Check if this is a FedEx shipping method first
+        if not self._is_fedex_shipping_method(shipping_name.upper()):
+            return None
+
+        # Normalize the shipping method name to FedEx service type format
+        return self._normalize_shipping_name_to_service_type(shipping_name)
+
+    def _normalize_shipping_name_to_service_type(self, shipping_name: str) -> str:
+        """Normalize shipping method name to FedEx service type format"""
+        import re
+        
+        # Remove trademark symbols (®, ™, ©) and other special characters
+        normalized = re.sub(r'[®™©]', '', shipping_name)
+        
+        # Remove other special characters but keep spaces, letters, numbers
+        normalized = re.sub(r'[^\w\s]', '', normalized)
+        
+        # Replace multiple spaces with single space and strip
+        normalized = re.sub(r'\s+', ' ', normalized).strip()
+        
+        # Convert to uppercase
+        normalized = normalized.upper()
+        
+        # Add underscores around numbers (e.g., "2DAY" -> "2_DAY", "FEDEX 2DAY" -> "FEDEX_2_DAY")
+        # This regex finds transitions from letter to number or number to letter
+        normalized = re.sub(r'([A-Z])(\d)', r'\1_\2', normalized)  # Letter to number
+        normalized = re.sub(r'(\d)([A-Z])', r'\1_\2', normalized)  # Number to letter
+        
+        # Replace spaces with underscores
+        normalized = normalized.replace(' ', '_')
+        
+        # Clean up multiple underscores and remove leading/trailing underscores
+        normalized = re.sub(r'_+', '_', normalized)
+        normalized = normalized.strip('_')
+        
+        logger.info(f"Normalized shipping name: '{shipping_name}' -> '{normalized}'")
+        
+        return normalized
+
+    def _is_fedex_shipping_method(self, shipping_name_upper: str) -> bool:
+        """Check if the shipping method name indicates it's a FedEx method"""
+        fedex_indicators = [
+            'FEDEX',
+            'FDX',
+        ]
+        
+        # Check if any FedEx indicators are in the name
+        for indicator in fedex_indicators:
+            if indicator in shipping_name_upper:
+                return True
+                
+        # Check for specific FedEx service names that might not have "FEDEX" prefix
+        fedex_service_names = [
+            'EXPRESS SAVER',
+            'STANDARD OVERNIGHT', 
+            'PRIORITY OVERNIGHT',
+            'FIRST OVERNIGHT',
+        ]
+        
+        for service_name in fedex_service_names:
+            if service_name in shipping_name_upper:
+                # Additional check to make sure it's not UPS (e.g., "UPS EXPRESS SAVER" should return False)
+                if 'UPS' not in shipping_name_upper and 'USPS' not in shipping_name_upper:
+                    return True
+        
+        return False
+
+    def _get_shipper_from_warehouse(self, order) -> Optional[Dict[str, Any]]:
+        """Extract shipper information from order warehouse data if available"""
+        try:   
+            if hasattr(order, 'lines'):
+                lines = order.lines.all()
+                for line in lines:
+                    if hasattr(line, 'allocations'):
+                        allocations = line.allocations.all()
+                        for allocation in allocations:
+                            if hasattr(allocation, 'stock') and hasattr(allocation.stock, 'warehouse'):
+                                warehouse = allocation.stock.warehouse
+                                return self._format_warehouse_as_shipper(warehouse)
+            
+            return None
+
+        except Exception:
+            return None
+
+    def _format_warehouse_as_shipper(self, warehouse) -> Dict[str, Any]:
+        """Format warehouse object as FedEx shipper information"""
+        shipper_info = {
+            "contact": {
+                "personName": getattr(warehouse, 'name', 'Warehouse'),
+                "companyName": getattr(warehouse, 'name', None),
+                "phoneNumber": None,
+                "emailAddress": getattr(warehouse, 'email', None),
+            },
+            "address": {
+                "streetLines": [],
+                "city": None,
+                "stateOrProvinceCode": None,
+                "postalCode": None,
+                "countryCode": "US",
+            }
+        }
+        
+        # Extract address information if available
+        if hasattr(warehouse, 'address') and warehouse.address:
+            addr = warehouse.address
+            
+            # Build street lines
+            street_lines = []
+            if hasattr(addr, 'street_address_1') and addr.street_address_1:
+                street_lines.append(addr.street_address_1)
+            if hasattr(addr, 'street_address_2') and addr.street_address_2:
+                street_lines.append(addr.street_address_2)
+            
+            shipper_info["address"].update({
+                "streetLines": street_lines[:3] if street_lines else None,
+                "city": getattr(addr, 'city', None),
+                "stateOrProvinceCode": getattr(addr, 'country_area', None),
+                "postalCode": getattr(addr, 'postal_code', None),
+                "countryCode": getattr(addr.country, 'code', 'US') if hasattr(addr, 'country') else 'US',
+            })
+        
+
+            shipper_info["contact"]["phoneNumber"] = str(getattr(addr, 'phone', None)) if getattr(addr, 'phone', None) else None
+
+        
+        return shipper_info
+
+
+    def _owns_method_id(self, method_id: Optional[str]) -> bool:
+        if not method_id:
+            return False
+        try:
+            _type, raw = graphene.Node.from_global_id(method_id)
+            method_id = raw
+        except Exception:
+            pass
+        prefix = f"{self.PLUGIN_ID}:"
+        return isinstance(method_id, str) and prefix in method_id
+    
+
+    
+    def order_fully_paid(self, order, previous_value, **kwargs):
+        """
+        Buy the label once the order is fully paid. Only act if this plugin owns
+        the selected shipping method and it's a FedEx shipping method.
+        """
+        
+        
+        try:
+            # First check if this order uses FedEx shipping
+            if not self._should_handle_order(order):
+                return previous_value
+
+            selected_method_id = self._get_selected_method_id_from_order(order)
+
+            if not self._owns_method_id(selected_method_id):
+                return previous_value
+
+            if selected_method_id is None:
+                return previous_value
+
+            # Check if snapshot exists before creating shipment
+            snap = self._load_snapshot_from_order(order)
+            if snap:
+                logger.info(f"FedExPlugin: Found existing snapshot: {snap}")
+            else:
+                logger.info("FedExPlugin: No snapshot found, will create from order data")
+
+            result = self.create_shipment(order, selected_method_id, label_format="PNG")
+
+            if hasattr(order, "store_value_in_private_metadata"):
+                try:
+                    order.store_value_in_private_metadata(items=[
+                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
+                    ])
+                    order.save(update_fields=["private_metadata"])
+                except (TypeError, ValueError):
+                    # Skip if result is not JSON serializable
+                    pass
+
+        except Exception as e:
+            logger.exception("%s: order_fully_paid shipment error on order %s: %s",
+                             self.PLUGIN_NAME, order.id, e)
+        return previous_value
+
+    def _should_handle_order(self, order) -> bool:
+        """Check if this order should be handled by FedEx plugin"""
+        try:
+            # Check shipping method name first
+            if hasattr(order, 'shipping_method_name') and order.shipping_method_name:
+                if self._is_fedex_shipping_method(order.shipping_method_name.upper()):
+                    logger.info(f"Order {order.id} uses FedEx shipping method: {order.shipping_method_name}")
+                    return True
+                else:
+                    logger.info(f"Order {order.id} does not use FedEx shipping method: {order.shipping_method_name}")
+                    return False
+            
+            # Check if we have a method ID that belongs to us
+            selected_method_id = self._get_selected_method_id_from_order(order)
+            if selected_method_id and self._owns_method_id(selected_method_id):
+                logger.info(f"Order {order.id} has FedEx method ID: {selected_method_id}")
+                return True
+                
+            logger.info(f"Order {order.id} does not appear to use FedEx shipping")
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking if order should be handled by FedEx: {e}")
+            return False
+
+    # >>> CHANGED SIGNATURE ONLY: add **kwargs to avoid unexpected kwarg errors
+    def order_created(self, order, previous_value, **kwargs):
+        """
+        If invoked by Saleor, copy the cached checkout snapshot into order.private_metadata so
+        create_shipment() can find it later. Your code should store order.metadata['checkout_token'] if needed.
+        """
+        return previous_value
