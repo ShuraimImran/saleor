@@ -44,20 +44,7 @@ class FedExShippingPlugin(BasePlugin):
             "help_text": "FedEx Account Number",
             "label": "Account Number",
         },
-        {
-            "name": "origin_postal_code",
-            "value": "",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin postal/zip code for shipping calculations",
-            "label": "Origin Postal Code",
-        },
-        {
-            "name": "origin_country_code",
-            "value": "US",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin country code (e.g., US, CA)",
-            "label": "Origin Country Code",
-        },
+        # Origin data will be extracted from warehouse automatically
         {
             "name": "use_production",
             "value": False,
@@ -83,16 +70,7 @@ class FedExShippingPlugin(BasePlugin):
             "help_text": "FedEx Account Number",
             "label": "Account Number",
         },
-        "origin_postal_code": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin postal/zip code for shipping calculations",
-            "label": "Origin Postal Code",
-        },
-        "origin_country_code": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin country code (e.g., US, CA)",
-            "label": "Origin Country Code",
-        },
+        # Origin data extracted from warehouse automatically
         "use_production": {
             "name": "use_production",
             "type": ConfigurationTypeField.BOOLEAN,
@@ -150,7 +128,7 @@ class FedExShippingPlugin(BasePlugin):
         if not plugin_configuration.active:
             return
         
-        required_fields = ["client_id", "client_secret", "account_number", "origin_postal_code", "origin_country_code"]
+        required_fields = ["client_id", "client_secret", "account_number"]
         missing_fields = []
         
         for r in required_fields:
@@ -562,9 +540,17 @@ class FedExShippingPlugin(BasePlugin):
                 recipient_address["streetLines"].append(address.street_address_2)
         
         recipient_address["residential"] = True
+        # Get shipper address from warehouse data
+        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout)
+        if not shipper_from_warehouse:
+            logger.error("No warehouse information found for FedEx rate request - cannot determine origin address")
+            raise RuntimeError("FedEx shipping requires warehouse address information. Please ensure proper warehouse allocation.")
+
+        # For rate requests, FedEx only needs postalCode and countryCode
+        warehouse_address = shipper_from_warehouse["address"]
         shipper_address = {
-            "postalCode": self._get_config_value('origin_postal_code', 'FEDEX_ORIGIN_POSTAL_CODE'),
-            "countryCode": self._get_config_value('origin_country_code', 'FEDEX_ORIGIN_COUNTRY_CODE'),
+            "postalCode": warehouse_address.get("postalCode"),
+            "countryCode": warehouse_address.get("countryCode", "US"),
         }
         
         packaging_type, package_dimensions = self._package_items_smart(checkout)
@@ -601,7 +587,8 @@ class FedExShippingPlugin(BasePlugin):
                 "specialServiceTypes": ["FEDEX_ONE_RATE"]
             }
         
-        origin_country = self._get_config_value('origin_country_code', 'FEDEX_ORIGIN_COUNTRY_CODE')
+        # Extract origin country from warehouse
+        origin_country = shipper_address.get("countryCode", "US")
         dest_country = address.country.code
         if origin_country != dest_country:
             payload["requestedShipment"]["customsClearanceDetail"] = {
@@ -630,7 +617,7 @@ class FedExShippingPlugin(BasePlugin):
                 request_url,
                 json=payload,
                 headers=headers,
-                timeout=60,  
+                timeout=60,
             )
             response.raise_for_status()
             data = response.json()
@@ -639,20 +626,20 @@ class FedExShippingPlugin(BasePlugin):
             if "output" in data and "rateReplyDetails" in data["output"]:
                 for detail in data["output"]["rateReplyDetails"]:
                     service_type = detail["serviceType"]
-                    service_name = detail.get("serviceName", f"FedEx {service_type}") 
+                    service_name = detail.get("serviceName", f"FedEx {service_type}")
                     shipment = detail["ratedShipmentDetails"][0]
                     amount = Decimal(shipment["totalNetCharge"])
                     currency = shipment["currency"]
-                    
+
                     available_services.append({
                         "service_type": service_type,
                         "service_name": service_name,
                         "rate": Money(amount, currency)
                     })
-            
             return available_services
 
-        except Exception:
+        except Exception as e:
+            logger.error(f"FedEx Rate API request failed: {e}")
             return []
 
     def _parse_service_from_method_id(self, method_id: str) -> str:
@@ -736,12 +723,14 @@ class FedExShippingPlugin(BasePlugin):
         base_url = "https://apis.fedex.com/" if use_production else "https://apis-sandbox.fedex.com/"
         url = f"{base_url}ship/v1/shipments"
 
-        # --- shipper from plugin config (contact + address) OR warehouse if available ---
+        # --- shipper from warehouse (required) ---
         shipper_from_warehouse = self._get_shipper_from_warehouse(order)
-        
-        if shipper_from_warehouse:
-            logger.info("Using warehouse information for shipper details")
-            shipper = shipper_from_warehouse
+
+        if not shipper_from_warehouse:
+            logger.error("No warehouse information found for FedEx shipment - cannot create shipper configuration")
+            raise RuntimeError("FedEx shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
+
+        shipper = shipper_from_warehouse
 
         # --- recipient from order ---
         to = order.shipping_address
@@ -768,7 +757,7 @@ class FedExShippingPlugin(BasePlugin):
 
         # For FedEx One Rate, don't include package details in requestedPackageLineItems
         if is_fedex_one_rate:
-            pkg = None
+            pkg = {}
         else:
             pkg = {
                 "weight": {"units": "LB", "value": weight_lb},
@@ -809,6 +798,7 @@ class FedExShippingPlugin(BasePlugin):
             payload["requestedShipment"]["shipmentSpecialServices"] = {
                 "specialServiceTypes": ["FEDEX_ONE_RATE"]
             }
+            payload["requestedShipment"]["requestedPackageLineItems"] = [pkg]
 
         headers = {
             "Content-Type": "application/json",
@@ -816,12 +806,11 @@ class FedExShippingPlugin(BasePlugin):
             "Authorization": f"Bearer {token}",
         }
         
-        logger.info(f"FedEx Ship API payload: {json.dumps(payload, indent=2, default=str)}")
-
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         try:
             resp.raise_for_status()
-        except requests.exceptions.HTTPError:
+        except requests.exceptions.HTTPError as e:
+            logger.error(f"FedEx Ship API error: {e} - Response: {resp.text}")
             raise
 
         data = resp.json()
@@ -1083,11 +1072,24 @@ class FedExShippingPlugin(BasePlugin):
         
         return False
 
-    def _get_shipper_from_warehouse(self, order) -> Optional[Dict[str, Any]]:
-        """Extract shipper information from order warehouse data if available"""
-        try:   
-            if hasattr(order, 'lines'):
-                lines = order.lines.all()
+    def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
+        """Extract shipper information from checkout/order warehouse data if available"""
+        try:
+            # Handle checkout object
+            if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
+                # This is a checkout
+                lines = checkout_or_order.lines.all()
+                for line in lines:
+                    if hasattr(line, 'variant') and hasattr(line.variant, 'stocks'):
+                        stocks = line.variant.stocks.all()
+                        for stock in stocks:
+                            if hasattr(stock, 'warehouse') and stock.warehouse:
+                                warehouse = stock.warehouse
+                                return self._format_warehouse_as_shipper(warehouse)
+
+            # Handle order object
+            elif hasattr(checkout_or_order, 'lines'):
+                lines = checkout_or_order.lines.all()
                 for line in lines:
                     if hasattr(line, 'allocations'):
                         allocations = line.allocations.all()
@@ -1095,7 +1097,7 @@ class FedExShippingPlugin(BasePlugin):
                             if hasattr(allocation, 'stock') and hasattr(allocation.stock, 'warehouse'):
                                 warehouse = allocation.stock.warehouse
                                 return self._format_warehouse_as_shipper(warehouse)
-            
+
             return None
 
         except Exception:

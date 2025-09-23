@@ -33,8 +33,6 @@ class UPSShippingPlugin(BasePlugin):
     PLUGIN_NAME = "UPS Shipping"
     DEFAULT_ACTIVE = True
 
-    # Snapshots (for later label creation)
-    SNAPSHOT_META_KEY = "ups_rate_snapshot_v1"
 
     DEFAULT_CONFIGURATION = [
         # Auth
@@ -59,79 +57,7 @@ class UPSShippingPlugin(BasePlugin):
             "help_text": "UPS Account Number (ShipperNumber)",
             "label": "Account Number",
         },
-        # Shipper / origin
-        {
-            "name": "origin_postal_code",
-            "value": "",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin postal/zip code for shipping calculations",
-            "label": "Origin Postal Code",
-        },
-        {
-            "name": "origin_country_code",
-            "value": "US",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin country code (e.g., US, CA, GB)",
-            "label": "Origin Country Code",
-        },
-        {
-            "name": "origin_city",
-            "value": "",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin city (recommended for better quotes)",
-            "label": "Origin City",
-        },
-        {
-            "name": "origin_state",
-            "value": "",
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin state/province code (e.g., CA, NY, ON)",
-            "label": "Origin State",
-        },
-        # NEW: Shipper contact/address for Ship API
-        # {
-        #     "name": "shipper_person_name",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Shipper contact person name (UPS Ship API)",
-        #     "label": "Shipper Person Name",
-        # },
-        # {
-        #     "name": "shipper_company_name",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Shipper company name (UPS Ship API)",
-        #     "label": "Shipper Company Name",
-        # },
-        # {
-        #     "name": "shipper_phone",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Shipper phone (E.164 preferred)",
-        #     "label": "Shipper Phone",
-        # },
-        # {
-        #     "name": "shipper_email",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Shipper email",
-        #     "label": "Shipper Email",
-        # },
-        # {
-        #     "name": "origin_street1",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Origin street line 1",
-        #     "label": "Origin Street 1",
-        # },
-        # {
-        #     "name": "origin_street2",
-        #     "value": "",
-        #     "type": ConfigurationTypeField.STRING,
-        #     "help_text": "Origin street line 2 (optional)",
-        #     "label": "Origin Street 2",
-        # },
-        # Rate behavior
+        # Origin data will be extracted from warehouse automatically
         {
             "name": "dim_divisor",
             "value": "139",
@@ -186,26 +112,7 @@ class UPSShippingPlugin(BasePlugin):
             "help_text": "UPS Account Number (ShipperNumber)",
             "label": "Account Number",
         },
-        "origin_postal_code": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin postal/zip code for shipping calculations",
-            "label": "Origin Postal Code",
-        },
-        "origin_country_code": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin country code (e.g., US, CA, GB)",
-            "label": "Origin Country Code",
-        },
-        "origin_city": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin city (recommended for better quotes)",
-            "label": "Origin City",
-        },
-        "origin_state": {
-            "type": ConfigurationTypeField.STRING,
-            "help_text": "Origin state/province code (e.g., CA, NY, ON)",
-            "label": "Origin State",
-        },
+        # Origin data extracted from warehouse automatically
         # "shipper_person_name": {
         #     "type": ConfigurationTypeField.STRING,
         #     "help_text": "Shipper contact person name (UPS Ship API)",
@@ -294,6 +201,14 @@ class UPSShippingPlugin(BasePlugin):
     MAX_LENGTH_IN = 108.0
     MAX_LENGTH_PLUS_GIRTH_IN = 165.0  # L + 2W + 2H
 
+    def _get_cache_key(self, checkout_or_order):
+        """Get cache key using checkout token"""
+        if hasattr(checkout_or_order, 'token'):
+            return f"ups_snapshot_{checkout_or_order.token}"
+        elif hasattr(checkout_or_order, 'checkout_token'):
+            return f"ups_snapshot_{checkout_or_order.checkout_token}"
+        return None
+
     def __init__(self, *, configuration, active, channel=None, requestor_getter=None, db_config=None, allow_replica=True):
         super().__init__(configuration=configuration, active=active, channel=channel,
                          requestor_getter=requestor_getter, db_config=db_config, allow_replica=allow_replica)
@@ -311,7 +226,7 @@ class UPSShippingPlugin(BasePlugin):
         if not plugin_configuration.active:
             return
         config = {i["name"]: i["value"] for i in plugin_configuration.configuration}
-        required = ["client_id", "client_secret", "account_number", "origin_postal_code", "origin_country_code"]
+        required = ["client_id", "client_secret", "account_number"]
         missing = []
         for r in required:
             if not (config.get(r) or getattr(settings, f"UPS_{r.upper()}", "")):
@@ -343,7 +258,6 @@ class UPSShippingPlugin(BasePlugin):
 
         env = self._get("ups_environment", "production").lower()
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
-        logger.info(f"Fetching new UPS token from {base}/security/v1/oauth/token")
         url = f"{base}/security/v1/oauth/token"
 
         client_id = self._get("client_id")
@@ -532,7 +446,6 @@ class UPSShippingPlugin(BasePlugin):
         ups_fit = self._try_pack_into_ups_boxes(items)
         if ups_fit:
             code, dims_cm = ups_fit
-            logger.info(f"UPS: selected standard box {code} with dims(cm)={dims_cm}")
             return code, {
                 "length": int(self._round_up(dims_cm["length_cm"])),
                 "width": int(self._round_up(dims_cm["width_cm"])),
@@ -541,7 +454,6 @@ class UPSShippingPlugin(BasePlugin):
             }, total_weight_kg
 
         dims = self._fallback_your_packaging(items)
-        logger.info(f"UPS: fallback YOUR_PACKAGING dims(cm)={dims}")
         return "YOUR_PACKAGING", dims, total_weight_kg
 
     # ----------------- DIM weight & billable -----------------
@@ -552,10 +464,8 @@ class UPSShippingPlugin(BasePlugin):
             width_in = dims_cm["width"] / 2.54
             height_in = dims_cm["height"] / 2.54
 
-            logger.info(f"UPS: _billable_weight_lb dims_in=({length_in}, {width_in}, {height_in})")
 
             actual_lb = self._kg_to_lb(weight_kg)
-            logger.info(f"UPS: _billable_weight_lb actual_lb={actual_lb}")
 
 
             # choose DIM divisor
@@ -570,10 +480,6 @@ class UPSShippingPlugin(BasePlugin):
             if billed > self.MAX_WEIGHT_LB:
                 billed = self.MAX_WEIGHT_LB
 
-            logger.info(
-        f"UPS DIM calc: L={length_in:.1f}in W={width_in:.1f}in H={height_in:.1f}in "
-        f"actual={actual_lb:.1f}lb dim={dim_lb:.1f}lb divisor={divisor} -> billable={int(billed)}lb"
-    )
 
             return Decimal(str(int(billed)))
 
@@ -586,7 +492,6 @@ class UPSShippingPlugin(BasePlugin):
         dims_cm: Dict[str, Any],
         total_weight_kg: float,
     ) -> List[Dict[str, Any]]:
-        logger.info(f"UPS: _ups_rate_request total_weight_kg={total_weight_kg}")
 
         token = self._ups_token()
 
@@ -606,24 +511,14 @@ class UPSShippingPlugin(BasePlugin):
 
         url = f"{base}/api/rating/v2403/shop"  # UPS Rating API; RequestOption 'Shop' returns all services :contentReference[oaicite:3]{index=3}
 
-        shipper = {
-            "Name": "Shipper",
-            "ShipperNumber": self._get("account_number"),
-            "Address": {
-                "PostalCode": self._get("origin_postal_code"),
-                "CountryCode": self._get("origin_country_code", "US"),
-                **(
-                    {"City": self._get("origin_city")}
-                    if self._get("origin_city")
-                    else {}
-                ),
-                **(
-                    {"StateProvinceCode": self._get("origin_state")}
-                    if self._get("origin_state")
-                    else {}
-                ),
-            },
-        }
+        # Try to get shipper from warehouse - required for UPS rating
+        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout)
+        if shipper_from_warehouse:
+            logger.debug("Using warehouse information for UPS rate request")
+            shipper = shipper_from_warehouse
+        else:
+            logger.error("No warehouse information found for UPS rate request")
+            raise RuntimeError("UPS rate request requires warehouse address information. Please ensure the checkout has proper warehouse allocation.")
 
         recipient = {
             "Address": {
@@ -644,11 +539,6 @@ class UPSShippingPlugin(BasePlugin):
         }
 
         actual_lb = max(1, int(ceil(self._kg_to_lb(total_weight_kg))))
-
-
-        
-        logger.info(f"UPS: _ups_rate_request actual_lb={actual_lb}")
-
 
         pkg = {
             "PackagingType": {
@@ -720,9 +610,6 @@ class UPSShippingPlugin(BasePlugin):
 
         try:
 
-            logger.info(
-                f"UPS Rate Request: {json.dumps(payload, default=str)[:4000]}..."
-            )
 
             resp = requests.post(url, headers=headers, json=payload, timeout=45)
 
@@ -786,11 +673,6 @@ class UPSShippingPlugin(BasePlugin):
                             }
                         )
 
-                logger.info(
-                    f"UPS {code} {name}: total={amount} {currency}, "
-                    f"bill_wt={billing_weight} lb, transport={trans}, svc_opts={svc_opts}, "
-                    f"eta={delivery}, alerts={alerts}, itemized={items}"
-                )
 
                 methods.append(
                     {
@@ -826,7 +708,6 @@ class UPSShippingPlugin(BasePlugin):
 
     # ----------------- Public: Saleor hook -----------------
     def get_shipping_methods_for_checkout(self, checkout, previous_value):
-        logger.info("UPSPlugin: get_shipping_methods_for_checkout called")
         address = checkout.shipping_address
         if not address:
             return previous_value or []
@@ -847,72 +728,34 @@ class UPSShippingPlugin(BasePlugin):
 
         # cache a short-lived snapshot for later shipping (optional but useful)
         try:
-            # try getting checkout token if available
-            token = getattr(checkout, "token", None)
-            snapshot = {
-                "carrier": "UPS",
-                "packaging_type": packaging_code,
-                "dims_cm": dims_cm,
-                "total_weight_kg": float(total_weight_kg),
-                "rates_by_service": {
-                    r["service_code"]: {
-                        "service_name": r["service_name"],
-                        "amount": str(r["rate"].amount),
-                        "currency": str(r["rate"].currency),
-                    }
-                    for r in rates
-                },
-                "checkout_id": str(getattr(checkout, "id", "")),
-                "checkout_token": str(token or ""),
-            }
-            if token:
-                cache.set(f"ups_rates:{token}", snapshot, timeout=15 * 60)
-            # also persist on checkout private metadata if available
-            if hasattr(checkout, "store_value_in_private_metadata"):
-                checkout.store_value_in_private_metadata(items=[(self.SNAPSHOT_META_KEY, json.dumps(snapshot))])
-                checkout.save(update_fields=["private_metadata"])
+            cache_key = self._get_cache_key(checkout)
+            if cache_key:
+                snapshot = {
+                    "packaging_type": packaging_code,
+                    "dims_cm": dims_cm,
+                    "total_weight_kg": float(total_weight_kg),
+                }
+                cache.set(cache_key, snapshot, timeout=15 * 60)
         except Exception as e:
             logger.warning(f"UPS snapshot capture failed: {e}")
 
-        if not ups_methods:
-            logger.info("UPS: no services returned")
         return (previous_value or []) + ups_methods
 
     # ----------------- Shipment creation -----------------
     def _is_sandbox(self) -> bool:
         return str(self._get("ups_environment", "production")).lower() != "production"
 
-    def _shipper_conf(self) -> Dict[str, Any]:
-        def val(name, default=""):
-            v = self._get(name, default)
-            return ("" if v is None else str(v)).strip()
+    def _shipper_conf(self, order=None) -> Dict[str, Any]:
+        # Try to get shipper from warehouse first
+        if order:
+            shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+            if shipper_from_warehouse:
+                logger.debug("Using warehouse information for UPS ship request")
+                return shipper_from_warehouse
 
-        shipper = {
-            "Name": val("shipper_person_name") or val("shipper_company_name") or "Shipper",
-            "ShipperNumber": val("account_number"),
-            "Address": {
-                "AddressLine": [x for x in [val("origin_street1"), val("origin_street2")] if x],
-                "City": val("origin_city"),
-                "StateProvinceCode": val("origin_state"),
-                "PostalCode": val("origin_postal_code"),
-                "CountryCode": val("origin_country_code") or "US",
-            },
-        }
-
-        if self._is_sandbox():
-            if not shipper["Address"]["AddressLine"]:
-                shipper["Address"]["AddressLine"] = ["123 Test St"]
-            if not shipper["Address"]["City"]:
-                shipper["Address"]["City"] = "SAN DIEGO"
-            if not shipper["Address"]["StateProvinceCode"]:
-                shipper["Address"]["StateProvinceCode"] = "CA"
-            if not shipper["Address"]["PostalCode"]:
-                shipper["Address"]["PostalCode"] = "92108"
-            if not shipper["Address"]["CountryCode"]:
-                shipper["Address"]["CountryCode"] = "US"
-            if not shipper["Name"]:
-                shipper["Name"] = "Sandbox Shipper"
-        return shipper
+        # If no warehouse data available, raise an error - no hardcoded fallbacks
+        logger.error("No warehouse information found for UPS shipment - cannot create shipper configuration")
+        raise RuntimeError("UPS shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
 
     def _recipient_from_order(self, order) -> Dict[str, Any]:
         to = order.shipping_address
@@ -946,25 +789,12 @@ class UPSShippingPlugin(BasePlugin):
     ) -> Dict[str, Any]:
         service_code = self._parse_service_from_method_id(selected_method_id)
 
-        # Load snapshot from order.private_metadata, else from cache via checkout_token if you stored it
+        # Load snapshot from cache using checkout token
         snap = snapshot_override
-        if not snap and hasattr(order, "get_private_metadata"):
-            try:
-                raw = order.get_private_metadata().get(self.SNAPSHOT_META_KEY)
-                if raw:
-                    snap = json.loads(raw)
-            except Exception:
-                pass
         if not snap:
-            # Optional: try cache by token in order.metadata
-            try:
-                token = None
-                if hasattr(order, "get_metadata"):
-                    token = order.get_metadata().get("checkout_token")
-                if token:
-                    snap = cache.get(f"ups_rates:{token}")
-            except Exception:
-                pass
+            cache_key = self._get_cache_key(order)
+            if cache_key:
+                snap = cache.get(cache_key)
 
         if not snap:
             raise RuntimeError("UPS rate snapshot not found on order; cannot create shipment.")
@@ -990,7 +820,7 @@ class UPSShippingPlugin(BasePlugin):
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
         url = f"{base}/api/shipments/v2403/ship"
 
-        shipper = self._shipper_conf()
+        shipper = self._shipper_conf(order)
         recipient = self._recipient_from_order(order)
 
         def kg_to_lb(kg: float) -> str:
@@ -1051,7 +881,6 @@ class UPSShippingPlugin(BasePlugin):
             "transactionSrc": "Saleor UPS Plugin",
         }
 
-        logger.info(f"UPS Ship Request: {json.dumps(payload)[:4000]}...")
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         try:
             resp.raise_for_status()
@@ -1081,20 +910,139 @@ class UPSShippingPlugin(BasePlugin):
                 except Exception:
                     pass
 
-        logger.info(f"UPS Ship OK: id={shipment_id}, tracks={tracking_numbers}")
         return {"shipment_id": shipment_id, "tracking_numbers": tracking_numbers, "labels": labels}
 
     # ----------------- Event helpers & hooks -----------------
     def _get_selected_method_id_from_order(self, order) -> Optional[str]:
+        """Get shipping method identifier from order - try method ID first, then fall back to shipping method name"""
         sel = None
         try:
+            # First try to get from metadata (traditional approach)
             if hasattr(order, "get_metadata"):
                 sel = (order.get_metadata() or {}).get("selected_shipping_method_id") or sel
             if hasattr(order, "get_private_metadata"):
                 sel = (order.get_private_metadata() or {}).get("selected_shipping_method_id") or sel
-        except Exception:
-            pass
+
+            # If no method ID found, try to use shipping_method_name from order
+            if not sel and hasattr(order, 'shipping_method_name') and order.shipping_method_name:
+                logger.debug(f"No method ID found, attempting to derive from shipping_method_name: {order.shipping_method_name}")
+                # Convert shipping method name to UPS service type
+                ups_service = self._map_shipping_name_to_ups_service(order.shipping_method_name)
+                if ups_service:
+                    sel = f"{self.PLUGIN_ID}:{ups_service}"
+                    logger.debug(f"Mapped shipping method name '{order.shipping_method_name}' to service ID: {sel}")
+
+        except Exception as e:
+            logger.error(f"Error getting selected method ID from order: {e}")
+
         return sel
+
+    def _map_shipping_name_to_ups_service(self, shipping_name: str) -> Optional[str]:
+        """Map shipping method name to UPS service type by normalizing the name"""
+        if not shipping_name:
+            return None
+
+        # Check if this is a UPS shipping method first
+        if not self._is_ups_shipping_method(shipping_name.upper()):
+            return None
+
+        # Normalize the shipping method name to UPS service type format
+        return self._normalize_shipping_name_to_service_type(shipping_name)
+
+    def _normalize_shipping_name_to_service_type(self, shipping_name: str) -> str:
+        """Normalize shipping method name to UPS service type format"""
+        import re
+
+        # Remove trademark symbols (®, ™, ©) and other special characters
+        normalized = re.sub(r'[®™©]', '', shipping_name)
+
+        # Remove other special characters but keep spaces, letters, numbers
+        normalized = re.sub(r'[^\w\s]', '', normalized)
+
+        # Replace multiple spaces with single space and strip
+        normalized = re.sub(r'\s+', ' ', normalized).strip()
+
+        # Convert to uppercase and replace spaces with underscores
+        normalized = normalized.upper().replace(' ', '_')
+
+        # Clean up multiple underscores and remove leading/trailing underscores
+        normalized = re.sub(r'_+', '_', normalized)
+        normalized = normalized.strip('_')
+
+        logger.debug(f"Normalized shipping name: '{shipping_name}' -> '{normalized}'")
+
+        # Map common UPS service names to service codes
+        name_to_code_map = {
+            'UPS_NEXT_DAY_AIR': '01',
+            'UPS_2ND_DAY_AIR': '02',
+            'UPS_GROUND': '03',
+            'UPS_3_DAY_SELECT': '12',
+            'UPS_NEXT_DAY_AIR_SAVER': '13',
+            'UPS_NEXT_DAY_AIR_EARLY': '14',
+            'UPS_WORLDWIDE_EXPRESS_PLUS': '54',
+            'UPS_WORLDWIDE_SAVER': '65',
+            'UPS_WORLDWIDE_EXPRESS': '07',
+            'UPS_WORLDWIDE_EXPEDITED': '08',
+            'UPS_STANDARD': '11',
+            'UPS_2ND_DAY_AIR_AM': '59',
+            # Additional variations
+            'NEXT_DAY_AIR': '01',
+            '2ND_DAY_AIR': '02',
+            'GROUND': '03',
+            '3_DAY_SELECT': '12',
+            'NEXT_DAY_AIR_SAVER': '13',
+            'NEXT_DAY_AIR_EARLY': '14',
+            'WORLDWIDE_EXPRESS_PLUS': '54',
+            'WORLDWIDE_SAVER': '65',
+            'WORLDWIDE_EXPRESS': '07',
+            'WORLDWIDE_EXPEDITED': '08',
+            'STANDARD': '11',
+            '2ND_DAY_AIR_AM': '59',
+        }
+
+        service_code = name_to_code_map.get(normalized)
+        if service_code:
+            logger.debug(f"Mapped UPS service name '{normalized}' to code: {service_code}")
+            return service_code
+
+        # If no exact match, try partial matching
+        for name_pattern, code in name_to_code_map.items():
+            if name_pattern in normalized:
+                logger.debug(f"Partial match: '{normalized}' contains '{name_pattern}', mapped to code: {code}")
+                return code
+
+        logger.warning(f"Could not map UPS shipping name '{shipping_name}' to service code")
+        return None
+
+    def _is_ups_shipping_method(self, shipping_name_upper: str) -> bool:
+        """Check if the shipping method name indicates it's a UPS method"""
+        ups_indicators = [
+            'UPS',
+        ]
+
+        # Check if any UPS indicators are in the name
+        for indicator in ups_indicators:
+            if indicator in shipping_name_upper:
+                return True
+
+        # Check for specific UPS service names that might not have "UPS" prefix
+        ups_service_names = [
+            'NEXT DAY AIR',
+            '2ND DAY AIR',
+            'GROUND',
+            '3 DAY SELECT',
+            'WORLDWIDE EXPRESS',
+            'WORLDWIDE SAVER',
+            'WORLDWIDE EXPEDITED',
+        ]
+
+        for service_name in ups_service_names:
+            if service_name in shipping_name_upper:
+                # Additional check to make sure it's not FedEx (e.g., "FEDEX GROUND" should return False)
+                if 'FEDEX' not in shipping_name_upper and 'FDX' not in shipping_name_upper and 'USPS' not in shipping_name_upper:
+                    return True
+
+        return False
 
     def _owns_method_id(self, method_id: Optional[str]) -> bool:
         if not method_id:
@@ -1107,13 +1055,25 @@ class UPSShippingPlugin(BasePlugin):
         Buy the label once the order is fully paid. Only act if this plugin owns
         the selected shipping method.
         """
-        logger.info("UPSPlugin: order_fully_paid called")
+        logger.debug("%s: order_fully_paid called for order %s", self.PLUGIN_NAME, order.id)
         try:
-            selected_method_id = self._get_selected_method_id_from_order(order)
-            if not self._owns_method_id(selected_method_id):
-                logger.info("UPSPlugin: order_fully_paid skipping, not our method")
+            # Check if this order should be handled by UPS
+            if not self._should_handle_order(order):
+                logger.debug(f"UPS plugin: Order {order.id} does not use UPS shipping, skipping")
                 return previous_value
 
+            selected_method_id = self._get_selected_method_id_from_order(order)
+            logger.debug(f"UPS plugin: Found method ID for order {order.id}: {selected_method_id}")
+
+            if not self._owns_method_id(selected_method_id):
+                logger.debug(f"UPS plugin: Method ID {selected_method_id} not owned by UPS plugin")
+                return previous_value
+
+            if not selected_method_id:
+                logger.warning(f"UPS plugin: No method ID found for order {order.id}")
+                return previous_value
+
+            logger.info(f"UPS plugin: Creating shipment for order {order.id} with method {selected_method_id}")
             result = self.create_shipment(order, selected_method_id, label_format="PNG")
 
             if hasattr(order, "store_value_in_private_metadata"):
@@ -1122,32 +1082,111 @@ class UPSShippingPlugin(BasePlugin):
                 ])
                 order.save(update_fields=["private_metadata"])
 
-            logger.info("%s: shipment created for order %s -> %s", self.PLUGIN_NAME, order.id, result)
+            logger.info(f"UPS plugin: Successfully created shipment for order {order.id}: {result}")
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
                              self.PLUGIN_NAME, order.id, e)
         return previous_value
 
+    def _should_handle_order(self, order) -> bool:
+        """Check if this order should be handled by UPS plugin"""
+        try:
+            # Check shipping method name first
+            if hasattr(order, 'shipping_method_name') and order.shipping_method_name:
+                if self._is_ups_shipping_method(order.shipping_method_name.upper()):
+                    logger.debug(f"Order {order.id} uses UPS shipping method: {order.shipping_method_name}")
+                    return True
+                else:
+                    logger.debug(f"Order {order.id} does not use UPS shipping method: {order.shipping_method_name}")
+                    return False
+
+            # Check if we have a method ID that belongs to us
+            selected_method_id = self._get_selected_method_id_from_order(order)
+            if selected_method_id and self._owns_method_id(selected_method_id):
+                logger.debug(f"Order {order.id} has UPS method ID: {selected_method_id}")
+                return True
+
+            logger.debug(f"Order {order.id} has no UPS shipping method or method ID")
+            return False
+
+        except Exception as e:
+            logger.error(f"Error checking if order {order.id} should be handled by UPS: {e}")
+            return False
+
     def order_created(self, order, previous_value, **kwargs):
         """
-        Optional: copy the cached checkout snapshot into order.private_metadata so
-        create_shipment() can find it later. Safe to keep; accepts **kwargs.
+        No longer needed - UPS now uses direct cache lookup like FedEx
         """
-        try:
-            # If already present, do nothing
-            if hasattr(order, "get_private_metadata"):
-                if (order.get_private_metadata() or {}).get(self.SNAPSHOT_META_KEY):
-                    return previous_value
-
-            # Try fetch from cache via checkout_token on order.metadata
-            token = None
-            if hasattr(order, "get_metadata"):
-                token = (order.get_metadata() or {}).get("checkout_token")
-            snap = cache.get(f"ups_rates:{token}") if token else None
-
-            if snap and hasattr(order, "store_value_in_private_metadata"):
-                order.store_value_in_private_metadata(items=[(self.SNAPSHOT_META_KEY, json.dumps(snap))])
-                order.save(update_fields=["private_metadata"])
-        except Exception as e:
-            logger.warning(f"UPS: order_created snapshot persist failed: {e}")
         return previous_value
+
+    def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
+        """Extract shipper information from checkout/order warehouse data if available"""
+        try:
+            # Handle checkout object
+            if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
+                # This is a checkout
+                lines = checkout_or_order.lines.all()
+                for line in lines:
+                    if hasattr(line, 'variant') and hasattr(line.variant, 'stocks'):
+                        stocks = line.variant.stocks.all()
+                        for stock in stocks:
+                            if hasattr(stock, 'warehouse'):
+                                warehouse = stock.warehouse
+                                return self._format_warehouse_as_shipper(warehouse)
+
+            # Handle order object
+            elif hasattr(checkout_or_order, 'lines'):
+                # This is an order
+                lines = checkout_or_order.lines.all()
+                for line in lines:
+                    if hasattr(line, 'allocations'):
+                        allocations = line.allocations.all()
+                        for allocation in allocations:
+                            if hasattr(allocation, 'stock') and hasattr(allocation.stock, 'warehouse'):
+                                warehouse = allocation.stock.warehouse
+                                return self._format_warehouse_as_shipper(warehouse)
+
+            return None
+
+        except Exception as e:
+            logger.warning(f"Error extracting warehouse information: {e}")
+            return None
+
+    def _format_warehouse_as_shipper(self, warehouse) -> Dict[str, Any]:
+        """Format warehouse object as UPS shipper information"""
+        shipper_info = {
+            "Name": getattr(warehouse, 'name', 'Warehouse'),
+            "ShipperNumber": self._get("account_number"),
+            "Address": {
+                "PostalCode": None,
+                "CountryCode": "US",
+                "City": None,
+                "StateProvinceCode": None,
+            }
+        }
+
+        # Extract address information if available
+        if hasattr(warehouse, 'address') and warehouse.address:
+            addr = warehouse.address
+
+            # Build address lines
+            address_lines = []
+            if hasattr(addr, 'street_address_1') and addr.street_address_1:
+                address_lines.append(addr.street_address_1)
+            if hasattr(addr, 'street_address_2') and addr.street_address_2:
+                address_lines.append(addr.street_address_2)
+
+            shipper_info["Address"].update({
+                "AddressLine": address_lines[:3] if address_lines else None,
+                "City": getattr(addr, 'city', None),
+                "StateProvinceCode": getattr(addr, 'country_area', None),
+                "PostalCode": getattr(addr, 'postal_code', None),
+                "CountryCode": getattr(addr.country, 'code', 'US') if hasattr(addr, 'country') else 'US',
+            })
+
+            # Add phone number like FedEx does
+            if hasattr(addr, 'phone') and addr.phone:
+                shipper_info["Phone"] = str(addr.phone)
+
+        logger.debug(f"Formatted warehouse '{warehouse.name}' as UPS shipper: {shipper_info}")
+        return shipper_info

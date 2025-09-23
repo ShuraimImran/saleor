@@ -868,6 +868,7 @@ BUILTIN_PLUGINS = [
     "saleor.plugins.openid_connect.plugin.OpenIDConnectPlugin",
     "saleor.plugins.fedex_shipping.plugin.FedExShippingPlugin",
     "saleor.plugins.ups_shipping.plugin.UPSShippingPlugin",
+    "saleor.plugins.usps_shipping.plugin.USPSShippingPlugin",
     "saleor.payment.gateways.authorize_net.plugin.AuthorizeNetGatewayPlugin",
 ]
 
