@@ -10,6 +10,8 @@ import graphene
 
 import logging
 from typing import List, Dict, Any, Optional
+from collections import defaultdict
+from uuid import UUID
 
 import base64
 import json
@@ -805,7 +807,7 @@ class FedExShippingPlugin(BasePlugin):
             "X-locale": "en_US",
             "Authorization": f"Bearer {token}",
         }
-        
+        logger.info(f"FedEx Ship API payload: {json.dumps(payload, indent=2, default=str)}")
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         try:
             resp.raise_for_status()
@@ -1162,11 +1164,11 @@ class FedExShippingPlugin(BasePlugin):
     
     def order_fully_paid(self, order, previous_value, **kwargs):
         """
-        Buy the label once the order is fully paid. Only act if this plugin owns
-        the selected shipping method and it's a FedEx shipping method.
+        Buy the label once the order is fully paid and create fulfillment with tracking number.
+        Only act if this plugin owns the selected shipping method and it's a FedEx shipping method.
         """
-        
-        
+
+
         try:
             # First check if this order uses FedEx shipping
             if not self._should_handle_order(order):
@@ -1187,8 +1189,18 @@ class FedExShippingPlugin(BasePlugin):
             else:
                 logger.info("FedExPlugin: No snapshot found, will create from order data")
 
+            # Create FedEx shipment and get tracking number
             result = self.create_shipment(order, selected_method_id, label_format="PNG")
+            tracking_numbers = result.get("tracking_numbers", [])
 
+            if tracking_numbers:
+                # Create fulfillment with tracking number
+                self._create_order_fulfillment(order, tracking_numbers[0])
+                logger.info(f"FedEx fulfillment created for order {order.id} with tracking {tracking_numbers[0]}")
+            else:
+                logger.warning(f"FedEx shipment created for order {order.id} but no tracking number received")
+
+            # Store shipment result in metadata for reference
             if hasattr(order, "store_value_in_private_metadata"):
                 try:
                     order.store_value_in_private_metadata(items=[
@@ -1228,6 +1240,56 @@ class FedExShippingPlugin(BasePlugin):
         except Exception as e:
             logger.error(f"Error checking if order should be handled by FedEx: {e}")
             return False
+
+    def _create_order_fulfillment(self, order, tracking_number: str):
+        """Create fulfillment for the order with tracking number from FedEx shipment"""
+        try:
+            # Import required classes for fulfillment creation
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+
+            # Build fulfillment line info from order lines and their warehouse allocations
+            fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+            for order_line in order.lines.all():
+                # Get allocations for this order line to determine which warehouse to fulfill from
+                allocations = order_line.allocations.all()
+                for allocation in allocations:
+                    if allocation.quantity_allocated > 0:
+                        warehouse_pk = allocation.stock.warehouse.pk
+                        fulfillment_lines_for_warehouses[warehouse_pk].append({
+                            "order_line": order_line,
+                            "quantity": allocation.quantity_allocated
+                        })
+
+            if not fulfillment_lines_for_warehouses:
+                logger.error(f"No warehouse allocations found for FedEx order {order.id}")
+                return
+
+            # Get required objects for fulfillment creation
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            # Create fulfillments with tracking number
+            fulfillments = create_fulfillments(
+                user=None,  # System-generated fulfillment
+                app=None,   # Plugin-generated fulfillment
+                order=order,
+                fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
+                manager=manager,
+                site_settings=site_settings,
+                notify_customer=True,
+                auto=True,
+                auto_approved=True,
+                allow_stock_to_be_exceeded=False,
+                tracking_number=tracking_number,
+            )
+
+            logger.info(f"Created {len(fulfillments)} fulfillments for FedEx order {order.id} with tracking {tracking_number}")
+
+        except Exception as e:
+            logger.exception(f"Failed to create fulfillment for FedEx order {order.id}: {e}")
 
     # >>> CHANGED SIGNATURE ONLY: add **kwargs to avoid unexpected kwarg errors
     def order_created(self, order, previous_value, **kwargs):
