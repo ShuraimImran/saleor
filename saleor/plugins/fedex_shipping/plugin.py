@@ -261,7 +261,6 @@ class FedExShippingPlugin(BasePlugin):
 
         # --- FedEx One Rate path (uses normalized items) ---
         if total_weight_kg <= 22.6796:  # ~50 lb
-            logger.info(f"✅ Weight {total_weight_kg:.2f} kg qualifies for FedEx One Rate")
 
             combined_length = 0.0
             combined_width  = 0.0
@@ -305,7 +304,6 @@ class FedExShippingPlugin(BasePlugin):
             total_height += it["height"] * q
 
         if total_length == 0 or total_width == 0 or total_height == 0:
-            logger.info("Using default dimensions for YOUR_PACKAGING")
             return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
 
         # ceil to whole cm and clamp to FedEx max 108 in (274 cm)
@@ -459,7 +457,6 @@ class FedExShippingPlugin(BasePlugin):
 
         # FedEx One Rate path
         if total_weight_kg <= 22.6796:  # ~50 lb
-            logger.info(f"✅ Weight {total_weight_kg:.2f} kg qualifies for FedEx One Rate")
 
             combined_length = 0.0
             combined_width  = 0.0
@@ -502,7 +499,6 @@ class FedExShippingPlugin(BasePlugin):
             total_height += it["height"] * q
 
         if total_length == 0 or total_width == 0 or total_height == 0:
-            logger.info("Using default dimensions for YOUR_PACKAGING")
             return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
 
         # Ceil to whole cm and clamp to FedEx max 108 in (274 cm)
@@ -520,7 +516,7 @@ class FedExShippingPlugin(BasePlugin):
         }
 
     
-    def _get_all_fedex_rates(self, address, weight_kg, checkout=None):
+    def _get_all_fedex_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None):
         """Get all available FedEx shipping rates in a single API call"""
         token = self._get_fedex_access_token()
         if not token:
@@ -554,8 +550,6 @@ class FedExShippingPlugin(BasePlugin):
             "postalCode": warehouse_address.get("postalCode"),
             "countryCode": warehouse_address.get("countryCode", "US"),
         }
-        
-        packaging_type, package_dimensions = self._package_items_smart(checkout)
         
         package_item = {
             "weight": {
@@ -622,7 +616,11 @@ class FedExShippingPlugin(BasePlugin):
                 timeout=60,
             )
             response.raise_for_status()
-            data = response.json()
+            try:
+                data = response.json()
+            except Exception as e:
+                logger.error(f"FedEx Rate API: Failed to parse JSON response: {e}. Response text: {response.text}")
+                raise
 
             available_services = []
             if "output" in data and "rateReplyDetails" in data["output"]:
@@ -807,7 +805,6 @@ class FedExShippingPlugin(BasePlugin):
             "X-locale": "en_US",
             "Authorization": f"Bearer {token}",
         }
-        logger.info(f"FedEx Ship API payload: {json.dumps(payload, indent=2, default=str)}")
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         try:
             resp.raise_for_status()
@@ -940,7 +937,11 @@ class FedExShippingPlugin(BasePlugin):
                 weight += quantity * weight_value
         
         weight = max(weight, 0.1)
-        available_services = self._get_all_fedex_rates(address, weight, checkout)
+
+        # Calculate package dimensions using smart packaging
+        packaging_type, package_dimensions = self._package_items_smart(checkout)
+
+        available_services = self._get_all_fedex_rates(address, weight, packaging_type, package_dimensions, checkout)
         
         fedex_methods = []
         for service in available_services:
@@ -958,18 +959,14 @@ class FedExShippingPlugin(BasePlugin):
                 )
             )
 
-        # Store snapshot for later shipment creation
+        # Store snapshot for later shipment creation (reuse already calculated values)
         try:
-            packaging_type, package_dimensions = self._package_items_smart(checkout)
             self._cache_rate_snapshot(
                 checkout=checkout,
                 packaging_type=packaging_type,
                 package_dimensions=package_dimensions,
                 total_weight_kg=float(weight),
-                rates=[
-                    {"service_type": s["service_type"], "service_name": s["service_name"], "rate": s["rate"]}
-                    for s in available_services
-                ],
+                rates=available_services,
             )
         except Exception:
             pass
@@ -990,12 +987,10 @@ class FedExShippingPlugin(BasePlugin):
             
             # If no method ID found, try to use shipping_method_name from order
             if not sel and hasattr(order, 'shipping_method_name') and order.shipping_method_name:
-                logger.info(f"No method ID found, attempting to derive from shipping_method_name: {order.shipping_method_name}")
                 # Convert shipping method name to FedEx service type
                 fedex_service = self._map_shipping_name_to_fedex_service(order.shipping_method_name)
                 if fedex_service:
                     sel = f"{self.PLUGIN_ID}:{fedex_service}"
-                    logger.info(f"Mapped shipping method name '{order.shipping_method_name}' to service ID: {sel}")
                     
         except Exception as e:
             logger.error(f"Error getting selected method ID from order: {e}")
@@ -1042,8 +1037,6 @@ class FedExShippingPlugin(BasePlugin):
         normalized = re.sub(r'_+', '_', normalized)
         normalized = normalized.strip('_')
         
-        logger.info(f"Normalized shipping name: '{shipping_name}' -> '{normalized}'")
-        
         return normalized
 
     def _is_fedex_shipping_method(self, shipping_name_upper: str) -> bool:
@@ -1071,23 +1064,135 @@ class FedExShippingPlugin(BasePlugin):
                 # Additional check to make sure it's not UPS (e.g., "UPS EXPRESS SAVER" should return False)
                 if 'UPS' not in shipping_name_upper and 'USPS' not in shipping_name_upper:
                     return True
-        
+
         return False
+
+    def _predict_allocation_warehouse(self, checkout):
+        """Predict which warehouse will be allocated for this checkout using Saleor's exact allocation strategy"""
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return None
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country (exact same as Saleor)
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id')
+            )
+
+            if not stocks:
+                return None
+
+            # Get existing allocations (same as Saleor's allocation logic)
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    # Sort by available quantity (total - allocated)
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    # Sort by warehouse order within channel
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)  # Put unknown warehouses at end
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+
+            # Group stocks by variant (same as Saleor)
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Simulate allocation process for each checkout line
+            allocation_warehouse = None
+            for line_data in checkout_line_data:
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                # Find first stock that can fulfill this line (same logic as _create_allocations)
+                for stock_data in variant_stocks:
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    if quantity_available > 0:
+                        # This stock would be allocated from - get its warehouse
+                        from saleor.warehouse.models import Warehouse
+                        warehouse_id = stock_data['warehouse_id']
+                        allocation_warehouse = Warehouse.objects.filter(id=warehouse_id).first()
+                        break
+
+                # Use the first allocation found as the primary warehouse
+                if allocation_warehouse:
+                    break
+
+            return allocation_warehouse
+
+        except Exception as e:
+            logger.exception(f"Failed to predict allocation warehouse: {e}")
+
+        return None
 
     def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
-                # This is a checkout
-                lines = checkout_or_order.lines.all()
-                for line in lines:
-                    if hasattr(line, 'variant') and hasattr(line.variant, 'stocks'):
-                        stocks = line.variant.stocks.all()
-                        for stock in stocks:
-                            if hasattr(stock, 'warehouse') and stock.warehouse:
-                                warehouse = stock.warehouse
-                                return self._format_warehouse_as_shipper(warehouse)
+                # This is a checkout - predict which warehouse will be allocated
+                predicted_warehouse = self._predict_allocation_warehouse(checkout_or_order)
+                if predicted_warehouse:
+                    return self._format_warehouse_as_shipper(predicted_warehouse)
 
             # Handle order object
             elif hasattr(checkout_or_order, 'lines'):
@@ -1145,7 +1250,6 @@ class FedExShippingPlugin(BasePlugin):
 
             shipper_info["contact"]["phoneNumber"] = str(getattr(addr, 'phone', None)) if getattr(addr, 'phone', None) else None
 
-        
         return shipper_info
 
 
@@ -1182,13 +1286,6 @@ class FedExShippingPlugin(BasePlugin):
             if selected_method_id is None:
                 return previous_value
 
-            # Check if snapshot exists before creating shipment
-            snap = self._load_snapshot_from_order(order)
-            if snap:
-                logger.info(f"FedExPlugin: Found existing snapshot: {snap}")
-            else:
-                logger.info("FedExPlugin: No snapshot found, will create from order data")
-
             # Create FedEx shipment and get tracking number
             result = self.create_shipment(order, selected_method_id, label_format="PNG")
             tracking_numbers = result.get("tracking_numbers", [])
@@ -1196,9 +1293,7 @@ class FedExShippingPlugin(BasePlugin):
             if tracking_numbers:
                 # Create fulfillment with tracking number
                 self._create_order_fulfillment(order, tracking_numbers[0])
-                logger.info(f"FedEx fulfillment created for order {order.id} with tracking {tracking_numbers[0]}")
-            else:
-                logger.warning(f"FedEx shipment created for order {order.id} but no tracking number received")
+              
 
             # Store shipment result in metadata for reference
             if hasattr(order, "store_value_in_private_metadata"):
@@ -1222,19 +1317,15 @@ class FedExShippingPlugin(BasePlugin):
             # Check shipping method name first
             if hasattr(order, 'shipping_method_name') and order.shipping_method_name:
                 if self._is_fedex_shipping_method(order.shipping_method_name.upper()):
-                    logger.info(f"Order {order.id} uses FedEx shipping method: {order.shipping_method_name}")
                     return True
                 else:
-                    logger.info(f"Order {order.id} does not use FedEx shipping method: {order.shipping_method_name}")
                     return False
             
             # Check if we have a method ID that belongs to us
             selected_method_id = self._get_selected_method_id_from_order(order)
             if selected_method_id and self._owns_method_id(selected_method_id):
-                logger.info(f"Order {order.id} has FedEx method ID: {selected_method_id}")
                 return True
                 
-            logger.info(f"Order {order.id} does not appear to use FedEx shipping")
             return False
             
         except Exception as e:
@@ -1271,6 +1362,10 @@ class FedExShippingPlugin(BasePlugin):
             manager = get_plugins_manager(allow_replica=False)
             site_settings = SiteSettings.objects.first()
 
+            if not site_settings:
+                logger.error(f"No site settings found for FedEx order {order.id} fulfillment")
+                return
+
             # Create fulfillments with tracking number
             fulfillments = create_fulfillments(
                 user=None,  # System-generated fulfillment
@@ -1286,7 +1381,6 @@ class FedExShippingPlugin(BasePlugin):
                 tracking_number=tracking_number,
             )
 
-            logger.info(f"Created {len(fulfillments)} fulfillments for FedEx order {order.id} with tracking {tracking_number}")
 
         except Exception as e:
             logger.exception(f"Failed to create fulfillment for FedEx order {order.id}: {e}")

@@ -302,120 +302,139 @@ class USPSShippingPlugin(BasePlugin):
         logger.info(f"✅ Selected smallest suitable box: {selected[0]} ({selected[2]})")
         return selected
 
-    def _calculate_package_dimensions(self, checkout):
-        """Calculate package dimensions based on products in checkout"""
+    def _package_items_smart(self, checkout) -> tuple[str, Dict]:
+        """Smart packaging algorithm that determines best packaging type and dimensions (matches FedEx/UPS logic)"""
         if not checkout:
-            return {
-                "length": 12, "width": 12, "height": 6, "units": "IN"
-            }
-        
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
         items = []
-        total_weight_lbs = 0
-        
+        total_weight_kg = 0.0
+
         all_dimensions = self._get_all_variant_dimensions_bulk(checkout)
-        
+
         for line in checkout.lines.all():
             variant = line.variant
-            quantity = line.quantity
-            
+            quantity = int(line.quantity or 0)
+            if quantity <= 0:
+                continue
+
+            # --- weight normalization ---
             variant_weight = line.variant.weight
             if variant_weight:
-                if hasattr(variant_weight, 'value'):
+                if hasattr(variant_weight, "value"):
                     weight_value = float(variant_weight.value)
-                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
-                        weight_value = weight_value / 1000
+                    if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                        weight_value = weight_value / 1000.0
                 else:
                     weight_value = float(variant_weight)
-                
-                weight_kg = weight_value
+                weight_kg = float(weight_value)
             else:
                 weight_kg = 0.1
-            
-            weight_lbs = self._convert_kg_to_lbs(weight_kg)
-            total_weight_lbs += weight_lbs * quantity
-            
-            dimensions_cm = all_dimensions.get(variant.id, {'length': 0, 'width': 0, 'height': 0})
-            
-            # Use smaller, more realistic default dimensions (small package)
-            length_cm = dimensions_cm['length'] or 10.0  # 4 inches
-            width_cm = dimensions_cm['width'] or 8.0    # 3 inches  
-            height_cm = dimensions_cm['height'] or 5.0  # 2 inches
-            
+
+            total_weight_kg += weight_kg * quantity
+
+            # --- dimensions fetch ---
+            dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
+
+            length_cm = dimensions_cm["length"] or 15.0
+            width_cm  = dimensions_cm["width"]  or 15.0
+            height_cm = dimensions_cm["height"] or 2.5
+
+            # === normalize per-item orientation so L >= W >= H (matches FedEx/UPS logic) ===
+            length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
             item = {
-                'length': length_cm,
-                'width': width_cm,
-                'height': height_cm,
-                'weight': weight_kg,
-                'quantity': quantity,
-                'variant_id': variant.id
+                "length": length_cm,
+                "width":  width_cm,
+                "height": height_cm,
+                "weight": weight_kg,
+                "quantity": quantity,
+                "variant_id": variant.id,
             }
             items.append(item)
-        
-        logger.info(f"Total weight: {total_weight_lbs:.2f} lbs")
-        
-        # Calculate combined dimensions more intelligently
-        max_length = 0
-        max_width = 0
-        total_height = 0
-        
-        for item in items:
-            quantity = item['quantity']
-            # Take the largest length and width
-            max_length = max(max_length, item['length'])
-            max_width = max(max_width, item['width'])
-            # Stack heights but with reasonable limits
-            total_height += item['height'] * min(quantity, 3)  # Limit stacking
-        
-        # Apply USPS size limits (130 inches combined length + girth)
-        # Convert to inches first
-        length_in = self._convert_cm_to_inches(max_length)
-        width_in = self._convert_cm_to_inches(max_width)
-        height_in = self._convert_cm_to_inches(total_height)
-        
-        # Ensure minimum dimensions
-        length_in = max(6, length_in)
-        width_in = max(4, width_in)
-        height_in = max(1, height_in)
-        
-        # Apply USPS maximum limits
-        # Max single dimension: 108 inches
-        # Max combined length + girth: 130 inches (length + 2*(width + height))
-        length_in = min(108, length_in)
-        width_in = min(108, width_in)
-        height_in = min(108, height_in)
-        
-        # Check combined length + girth limit
-        girth = 2 * (width_in + height_in)
-        combined = length_in + girth
-        
-        if combined > 130:
-            # Scale down proportionally
-            scale_factor = 130 / combined
-            length_in = int(length_in * scale_factor)
-            width_in = int(width_in * scale_factor)
-            height_in = int(height_in * scale_factor)
-        
-        # Final bounds check
-        length_in = max(6, min(108, int(length_in)))
-        width_in = max(4, min(108, int(width_in)))
-        height_in = max(1, min(108, int(height_in)))
-        
-        logger.info(f"Final package dimensions: {length_in}x{width_in}x{height_in} inches")
-        
-        return {
-            "length": length_in,
-            "width": width_in, 
-            "height": height_in,
-            "units": "IN"
+
+        # --- USPS flat rate boxes check (similar to FedEx One Rate) ---
+        if total_weight_kg <= 31.75:  # ~70 lb (USPS max flat rate weight)
+            combined_length = 0.0
+            combined_width  = 0.0
+            combined_height = 0.0
+            combined_weight = 0.0
+
+            for it in items:
+                q = it["quantity"]
+                combined_length = max(combined_length, it["length"])
+                combined_width  = max(combined_width,  it["width"])
+                combined_height += it["height"] * q
+                combined_weight += it["weight"] * q
+
+            combined_item = {
+                "length": combined_length,
+                "width": combined_width,
+                "height": combined_height,
+                "weight": combined_weight,
+            }
+
+            best_box_result = self._find_best_usps_box(combined_item)
+            if best_box_result:
+                box_type, _, service_type = best_box_result
+                if service_type == 'Priority Mail Express':
+                    box_info = self.USPS_PRIORITY_EXPRESS_BOXES[box_type]
+                else:
+                    box_info = self.USPS_PRIORITY_BOXES[box_type]
+                return box_type, {
+                    "length": int(box_info["length"]),
+                    "width":  int(box_info["width"]),
+                    "height": int(box_info["height"]),
+                    "units": "CM",
+                }
+
+        # --- Fallback: YOUR_PACKAGING with normalized aggregation (max L/W, sum H) ---
+        total_length = 0.0
+        total_width  = 0.0
+        total_height = 0.0
+
+        for it in items:
+            q = it["quantity"]
+            total_length = max(total_length, it["length"])
+            total_width  = max(total_width,  it["width"])
+            total_height += it["height"] * q
+
+        if total_length == 0 or total_width == 0 or total_height == 0:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # ceil to whole cm and clamp to USPS max 108 in (274 cm)
+        from math import ceil
+        final_length = max(15, min(274, int(ceil(total_length))))
+        final_width  = max(15, min(274, int(ceil(total_width))))
+        final_height = max(3,  min(274, int(ceil(total_height))))
+
+        return "YOUR_PACKAGING", {
+            "length": final_length,
+            "width":  final_width,
+            "height": final_height,
+            "units": "CM",
         }
+
+    def _calculate_package_dimensions(self, checkout):
+        """Legacy method - calls smart packaging and returns dimensions only"""
+        packaging_type, dims = self._package_items_smart(checkout)
+
+        # Convert to inches for USPS API
+        if dims["units"] == "CM":
+            return {
+                "length": int(self._convert_cm_to_inches(dims["length"])),
+                "width": int(self._convert_cm_to_inches(dims["width"])),
+                "height": int(self._convert_cm_to_inches(dims["height"])),
+                "units": "IN"
+            }
+        return dims
 
     def _is_domestic_shipping(self, address):
         """Check if shipping is domestic (US to US)"""
         return address.country.code == 'US'
 
-    def _get_usps_rates(self, address, weight_kg, checkout=None):
+    def _get_usps_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None):
         """Get USPS shipping rates using batch API call"""
-        logger.info(f"Requesting USPS rates for weight: {weight_kg} kg")
 
         token = self._get_usps_access_token()
         if not token:
@@ -434,11 +453,22 @@ class USPSShippingPlugin(BasePlugin):
             raise RuntimeError("Warehouse must have a postal code for USPS shipping")
 
         weight_lbs = self._convert_kg_to_lbs(weight_kg)
-        package_dims = self._calculate_package_dimensions(checkout)
 
-        logger.info(f"Origin ZIP: {origin_zip}")
-        logger.info(f"Total weight: {weight_lbs:.2f} lbs")
-        logger.info(f"Final package dimensions: {package_dims['length']}x{package_dims['width']}x{package_dims['height']} inches")
+        # Convert package dimensions to inches for USPS API with minimum dimensions
+        if package_dimensions["units"] == "CM":
+            package_dims = {
+                "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
+                "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
+                "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
+                "units": "IN"
+            }
+        else:
+            package_dims = {
+                "length": max(6, int(package_dimensions["length"])),
+                "width": max(4, int(package_dimensions["width"])),
+                "height": max(1, int(package_dimensions["height"])),
+                "units": "IN"
+            }
 
         base_url = self._get_usps_api_base_url()
         headers = {
@@ -490,6 +520,24 @@ class USPSShippingPlugin(BasePlugin):
             logger.error(f"USPS domestic API error: {e}")
             return self._get_fallback_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip)
 
+    def _format_service_name(self, mail_class: str) -> tuple[str, str]:
+        """Format service name and return both original and display versions"""
+        if not mail_class:
+            return 'SERVICE', 'Service'
+
+        # Convert underscores to spaces and title case
+        base_service_name = mail_class.replace('_', ' ').title()
+
+        # Check if it already contains USPS/Usps/usps
+        contains_usps = any(x in base_service_name.upper() for x in ['USPS', 'USPS'])
+
+        if contains_usps:
+            display_name = base_service_name
+        else:
+            display_name = f"Usps {base_service_name}"
+
+        return mail_class, display_name
+
     def _parse_shipping_options(self, options):
         """Parse shipping options from API response"""
         services = []
@@ -500,15 +548,14 @@ class USPSShippingPlugin(BasePlugin):
 
             if rate_options:
                 price = rate_options[0].get('totalBasePrice', 0)
-                base_service_name = mail_class.replace('_', ' ').title() if mail_class else 'Service'
-                service_name = f"USPS {base_service_name}"
+                original_service_type, display_service_name = self._format_service_name(mail_class)
 
                 services.append({
-                    "service_type": mail_class,
-                    "service_name": service_name,
+                    "service_type": original_service_type,
+                    "service_name": display_service_name,
+                    "original_service_type": original_service_type,  # Store original for API calls
                     "rate": Money(Decimal(str(price)), "USD")
                 })
-                logger.info(f"Found service: {service_name} ${price}")
 
         return services
 
@@ -583,14 +630,15 @@ class USPSShippingPlugin(BasePlugin):
                     headers=headers,
                     timeout=30
                 )
-                
+
                 if response.status_code == 200:
                     data = response.json()
                     if "totalBasePrice" in data:
-                        base_service_name = mail_class.replace("_", " ").title()
+                        original_service_type, display_service_name = self._format_service_name(mail_class)
                         return {
-                            "service_type": mail_class,
-                            "service_name": f"USPS {base_service_name}",
+                            "service_type": original_service_type,
+                            "service_name": display_service_name,
+                            "original_service_type": original_service_type,
                             "rate": Money(Decimal(str(data["totalBasePrice"])), "USD")
                         }
             except Exception as e:
@@ -605,24 +653,133 @@ class USPSShippingPlugin(BasePlugin):
                 result = future.result()
                 if result:
                     services.append(result)
-                    logger.info(f"Fallback found: {result['service_name']} ${result['rate'].amount}")
 
         return services
+
+    def _predict_allocation_warehouse(self, checkout):
+        """Predict which warehouse will be allocated for this checkout using Saleor's exact allocation strategy"""
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return None
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country (exact same as Saleor)
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id')
+            )
+
+            if not stocks:
+                return None
+
+            # Get existing allocations (same as Saleor's allocation logic)
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    # Sort by available quantity (total - allocated)
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    # Sort by warehouse order within channel
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)  # Put unknown warehouses at end
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+            # Group stocks by variant (same as Saleor)
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Simulate allocation process for each checkout line
+            allocation_warehouse = None
+            for line_data in checkout_line_data:
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                # Find first stock that can fulfill this line (same logic as _create_allocations)
+                for stock_data in variant_stocks:
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+
+                    if quantity_available > 0:
+                        # This stock would be allocated from - get its warehouse
+                        from saleor.warehouse.models import Warehouse
+                        warehouse_id = stock_data['warehouse_id']
+                        allocation_warehouse = Warehouse.objects.filter(id=warehouse_id).first()
+                        break
+
+                # Use the first allocation found as the primary warehouse
+                if allocation_warehouse:
+                    break
+
+            return allocation_warehouse
+
+        except Exception as e:
+            logger.exception(f"Failed to predict allocation warehouse: {e}")
+
+        return None
 
     def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
-                # This is a checkout
-                lines = checkout_or_order.lines.all()
-                for line in lines:
-                    if hasattr(line, 'variant') and hasattr(line.variant, 'stocks'):
-                        stocks = line.variant.stocks.all()
-                        for stock in stocks:
-                            if hasattr(stock, 'warehouse') and stock.warehouse:
-                                warehouse = stock.warehouse
-                                return self._format_warehouse_as_shipper(warehouse)
+                # This is a checkout - predict which warehouse will be allocated
+                predicted_warehouse = self._predict_allocation_warehouse(checkout_or_order)
+                if predicted_warehouse:
+                    return self._format_warehouse_as_shipper(predicted_warehouse)
 
             # Handle order object
             elif hasattr(checkout_or_order, 'lines'):
@@ -684,10 +841,10 @@ class USPSShippingPlugin(BasePlugin):
     def _create_usps_shipment(
         self,
         order,
-        service_type: str,
         weight_lbs: float,
         package_dims: Dict[str, Any],
         label_format: str = "PDF",
+        original_service_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create USPS shipment and generate label"""
         token = self._get_usps_access_token()
@@ -706,12 +863,15 @@ class USPSShippingPlugin(BasePlugin):
             logger.error("No warehouse information found for USPS shipment - cannot create shipper configuration")
             raise RuntimeError("USPS shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
 
+        # Use original service type for API calls (uppercase with underscores)
+        api_service_type = original_service_type.upper().replace(' ', '_') if original_service_type else "PRIORITY_MAIL"
+
         if is_domestic:
             url = f"{base_url}/labels/v3/label"
-            return self._create_domestic_shipment(url, order, service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
+            return self._create_domestic_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
         else:
             url = f"{base_url}/international-labels/v3/international-label"
-            return self._create_international_shipment(url, order, service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
+            return self._create_international_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
 
     def _create_domestic_shipment(self, url, order, service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse):
         """Create domestic USPS shipment using correct payload structure"""
@@ -740,7 +900,7 @@ class USPSShippingPlugin(BasePlugin):
                 "ZIPCode": to.postal_code or "",
             },
             "packageDescription": {
-                "mailClass": service_type.upper(),
+                "mailClass": service_type,
                 "rateIndicator": "SP",
                 "weightUOM": "lb",
                 "weight": round(weight_lbs, 1),
@@ -817,7 +977,7 @@ class USPSShippingPlugin(BasePlugin):
                 "length": package_dims["length"],
                 "height": package_dims["height"],
                 "width": package_dims["width"],
-                "mailClass": service_type.upper(),
+                "mailClass": service_type,
                 "rateIndicator": "E4",
                 "processingCategory": "MACHINABLE",
                 "destinationEntryFacilityType": "NONE",
@@ -916,30 +1076,230 @@ class USPSShippingPlugin(BasePlugin):
         """
         service_type = self._parse_service_from_method_id(selected_method_id)
 
-        # Calculate package details from order
-        weight_lbs = 0
+        # Load snapshot from cache using checkout token (same as FedEx)
+        snap = snapshot_override
+        if not snap:
+            cache_key = self._get_cache_key(order)
+            if cache_key:
+                snap = cache.get(cache_key)
+
+        if not snap:
+            snap = self._create_snapshot_from_order(order)
+            if not snap:
+                raise RuntimeError(
+                    "USPS rate snapshot not found and could not be created from order data. "
+                    "Unable to determine shipping details for USPS shipment."
+                )
+
+        # Get package details from snapshot
+        weight_lbs = float(snap.get("weight_lbs", 0.1))
+        package_dims = snap.get("package_dims", {"length": 12, "width": 8, "height": 6, "units": "IN"})
+
+        # Get original service type for API call
+        original_service_type = None
+        if "rates_by_service" in snap:
+            rate_info = snap["rates_by_service"].get(service_type, {})
+            original_service_type = rate_info.get("original_service_type")
+
+        return self._create_usps_shipment(order, weight_lbs, package_dims, label_format, original_service_type)
+
+    def _create_snapshot_from_order(self, order) -> Optional[Dict[str, Any]]:
+        """Create a shipping snapshot from order data using same logic as checkout"""
+        try:
+            packaging_type, package_dimensions = self._package_items_smart_for_order(order)
+
+            # Calculate total weight
+            total_weight_kg = 0.0
+            for line in order.lines.all():
+                variant = line.variant
+                quantity = line.quantity
+
+                variant_weight = variant.weight
+                if variant_weight:
+                    if hasattr(variant_weight, "value"):
+                        weight_value = float(variant_weight.value)
+                        if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                            weight_value = weight_value / 1000.0
+                    else:
+                        weight_value = float(variant_weight)
+                    weight_kg = float(weight_value)
+                else:
+                    weight_kg = 0.1
+
+                total_weight_kg += weight_kg * quantity
+
+            total_weight_kg = max(total_weight_kg, 0.1)
+            weight_lbs = self._convert_kg_to_lbs(total_weight_kg)
+
+            # Convert dimensions to inches for USPS
+            if package_dimensions["units"] == "CM":
+                package_dims_in = {
+                    "length": int(self._convert_cm_to_inches(package_dimensions["length"])),
+                    "width": int(self._convert_cm_to_inches(package_dimensions["width"])),
+                    "height": int(self._convert_cm_to_inches(package_dimensions["height"])),
+                    "units": "IN"
+                }
+            else:
+                package_dims_in = package_dimensions
+
+            snapshot = {
+                "packaging_type": packaging_type,
+                "weight_lbs": weight_lbs,
+                "package_dims": package_dims_in,
+            }
+
+            return snapshot
+
+        except Exception:
+            return None
+
+    def _package_items_smart_for_order(self, order) -> tuple[str, Dict]:
+        """Smart packaging algorithm for orders (same logic as checkout)"""
+        if not order:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        items = []
+        total_weight_kg = 0.0
+
+        all_dimensions = self._get_all_variant_dimensions_bulk_for_order(order)
+
         for line in order.lines.all():
             variant = line.variant
-            quantity = line.quantity
-            variant_weight = variant.weight
+            quantity = int(line.quantity or 0)
+            if quantity <= 0:
+                continue
 
+            # Weight normalization
+            variant_weight = variant.weight
             if variant_weight:
-                if hasattr(variant_weight, 'value'):
+                if hasattr(variant_weight, "value"):
                     weight_value = float(variant_weight.value)
-                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
-                        weight_value = weight_value / 1000
+                    if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                        weight_value = weight_value / 1000.0
                 else:
                     weight_value = float(variant_weight)
+                weight_kg = float(weight_value)
+            else:
+                weight_kg = 0.1
 
-                line_weight_kg = quantity * weight_value
-                weight_lbs += self._convert_kg_to_lbs(line_weight_kg)
+            total_weight_kg += weight_kg * quantity
 
-        weight_lbs = max(weight_lbs, 0.1)  # Minimum weight
+            # Dimensions fetch
+            dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
 
-        # Calculate package dimensions (reuse existing logic)
-        package_dims = self._calculate_package_dimensions_for_order(order)
+            length_cm = dimensions_cm["length"] or 15.0
+            width_cm  = dimensions_cm["width"]  or 15.0
+            height_cm = dimensions_cm["height"] or 2.5
 
-        return self._create_usps_shipment(order, service_type, weight_lbs, package_dims, label_format)
+            # Normalize per-item orientation so L >= W >= H
+            length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
+            item = {
+                "length": length_cm,
+                "width":  width_cm,
+                "height": height_cm,
+                "weight": weight_kg,
+                "quantity": quantity,
+                "variant_id": variant.id,
+            }
+            items.append(item)
+
+        # USPS flat rate boxes check
+        if total_weight_kg <= 31.75:  # ~70 lb
+            combined_length = 0.0
+            combined_width  = 0.0
+            combined_height = 0.0
+            combined_weight = 0.0
+
+            for it in items:
+                q = it["quantity"]
+                combined_length = max(combined_length, it["length"])
+                combined_width  = max(combined_width,  it["width"])
+                combined_height += it["height"] * q
+                combined_weight += it["weight"] * q
+
+            combined_item = {
+                "length": combined_length,
+                "width": combined_width,
+                "height": combined_height,
+                "weight": combined_weight,
+            }
+
+            best_box_result = self._find_best_usps_box(combined_item)
+            if best_box_result:
+                box_type, _, service_type = best_box_result
+                if service_type == 'Priority Mail Express':
+                    box_info = self.USPS_PRIORITY_EXPRESS_BOXES[box_type]
+                else:
+                    box_info = self.USPS_PRIORITY_BOXES[box_type]
+                return box_type, {
+                    "length": int(box_info["length"]),
+                    "width":  int(box_info["width"]),
+                    "height": int(box_info["height"]),
+                    "units": "CM",
+                }
+
+        # Fallback: YOUR_PACKAGING
+        total_length = 0.0
+        total_width  = 0.0
+        total_height = 0.0
+
+        for it in items:
+            q = it["quantity"]
+            total_length = max(total_length, it["length"])
+            total_width  = max(total_width,  it["width"])
+            total_height += it["height"] * q
+
+        if total_length == 0 or total_width == 0 or total_height == 0:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        from math import ceil
+        final_length = max(15, min(274, int(ceil(total_length))))
+        final_width  = max(15, min(274, int(ceil(total_width))))
+        final_height = max(3,  min(274, int(ceil(total_height))))
+
+        return "YOUR_PACKAGING", {
+            "length": final_length,
+            "width":  final_width,
+            "height": final_height,
+            "units": "CM",
+        }
+
+    def _get_all_variant_dimensions_bulk_for_order(self, order):
+        """Get dimensions for all variants in order with optimized queries"""
+        variants = [line.variant for line in order.lines.all()]
+
+        if not variants:
+            return {}
+
+        attribute_map = {'length_in', 'width_in', 'height_in'}
+
+        variants_with_attrs = type(variants[0]).objects.filter(
+            id__in=[v.id for v in variants]
+        ).prefetch_related(
+            'attributes__assignment__attribute',
+            'attributes__values'
+        )
+
+        variant_dimensions = {}
+        for variant in variants_with_attrs:
+            dimensions = {'length': 0.0, 'width': 0.0, 'height': 0.0}
+
+            for attr in variant.attributes.all():
+                slug = attr.assignment.attribute.slug
+                if slug in attribute_map:
+                    value = attr.values.first()
+                    if value and value.name:
+                        try:
+                            dim_name = slug.replace('_in', '')
+                            inches_value = float(value.name)
+                            dimensions[dim_name] = self._convert_inches_to_cm(inches_value)
+                        except (ValueError, TypeError):
+                            pass
+
+            variant_dimensions[variant.id] = dimensions
+
+        return variant_dimensions
 
     def _parse_service_from_method_id(self, method_id: str) -> str:
         """Parse service type from method ID"""
@@ -974,6 +1334,7 @@ class USPSShippingPlugin(BasePlugin):
         weight_lbs: float,
         package_dims: Dict[str, Any],
         rates: List[Dict[str, Any]],
+        packaging_type: str = None,
     ) -> None:
         """Store snapshot using checkout token as key"""
         cache_key = self._get_cache_key(checkout)
@@ -983,6 +1344,7 @@ class USPSShippingPlugin(BasePlugin):
         by_code = {
             r["service_type"]: {
                 "service_name": r["service_name"],
+                "original_service_type": r.get("original_service_type", r["service_type"]),
                 "amount": str(r["rate"].amount),
                 "currency": str(r["rate"].currency),
             }
@@ -991,6 +1353,7 @@ class USPSShippingPlugin(BasePlugin):
         snapshot = {
             "weight_lbs": float(weight_lbs),
             "package_dims": package_dims,
+            "packaging_type": packaging_type,
             "rates_by_service": by_code,
         }
 
@@ -1095,9 +1458,11 @@ class USPSShippingPlugin(BasePlugin):
                 logger.info(f"No weight found for variant {variant.id}")
         
         weight = max(weight, 0.1)  # Minimum weight
-        logger.info(f"Total calculated weight: {weight} kg")
-        
-        available_services = self._get_usps_rates(address, weight, checkout)
+
+        # Calculate package dimensions using smart packaging
+        packaging_type, package_dimensions = self._package_items_smart(checkout)
+
+        available_services = self._get_usps_rates(address, weight, packaging_type, package_dimensions, checkout)
         
         usps_methods = []
         for service in available_services:
@@ -1121,14 +1486,29 @@ class USPSShippingPlugin(BasePlugin):
         # Store snapshot for later shipment creation (reuse calculated values)
         if available_services:
             try:
+                # Convert dimensions to inches for USPS snapshot with minimum dimensions
+                weight_lbs = self._convert_kg_to_lbs(weight)
+                if package_dimensions["units"] == "CM":
+                    package_dims_in = {
+                        "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
+                        "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
+                        "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
+                        "units": "IN"
+                    }
+                else:
+                    package_dims_in = {
+                        "length": max(6, int(package_dimensions["length"])),
+                        "width": max(4, int(package_dimensions["width"])),
+                        "height": max(1, int(package_dimensions["height"])),
+                        "units": "IN"
+                    }
+
                 self._cache_rate_snapshot(
                     checkout=checkout,
-                    weight_lbs=self._convert_kg_to_lbs(weight),
-                    package_dims=self._calculate_package_dimensions(checkout),
-                    rates=[
-                        {"service_type": s["service_type"], "service_name": s["service_name"], "rate": s["rate"]}
-                        for s in available_services
-                    ],
+                    weight_lbs=weight_lbs,
+                    packaging_type=packaging_type,
+                    package_dims=package_dims_in,
+                    rates=available_services,
                 )
             except Exception as e:
                 logger.error(f"Failed to cache USPS rate snapshot: {e}")
@@ -1161,6 +1541,13 @@ class USPSShippingPlugin(BasePlugin):
                 logger.info("USPSPlugin: No snapshot found, will create from order data")
 
             result = self.create_shipment(order, selected_method_id, label_format="PDF")
+            tracking_numbers = result.get("tracking_numbers", [])
+
+            if tracking_numbers:
+                # Create fulfillment with tracking number
+                self._create_order_fulfillment(order, tracking_numbers[0])
+            else:
+                logger.error(f"USPS shipment created for order {order.id} but no tracking number received")
 
             if hasattr(order, "store_value_in_private_metadata"):
                 try:
@@ -1176,6 +1563,60 @@ class USPSShippingPlugin(BasePlugin):
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
                              self.PLUGIN_NAME, order.id, e)
         return previous_value
+
+    def _create_order_fulfillment(self, order, tracking_number: str):
+        """Create fulfillment for the order with tracking number from USPS shipment"""
+        try:
+            # Import required classes for fulfillment creation
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+            from collections import defaultdict
+            from uuid import UUID
+
+            # Build fulfillment line info from order lines and their warehouse allocations
+            fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+            for order_line in order.lines.all():
+                # Get allocations for this order line to determine which warehouse to fulfill from
+                allocations = order_line.allocations.all()
+                for allocation in allocations:
+                    if allocation.quantity_allocated > 0:
+                        warehouse_pk = allocation.stock.warehouse.pk
+                        fulfillment_lines_for_warehouses[warehouse_pk].append({
+                            "order_line": order_line,
+                            "quantity": allocation.quantity_allocated
+                        })
+
+            if not fulfillment_lines_for_warehouses:
+                logger.error(f"No warehouse allocations found for USPS order {order.id}")
+                return
+
+            # Get required objects for fulfillment creation
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            if not site_settings:
+                logger.error(f"No site settings found for USPS order {order.id} fulfillment")
+                return
+
+            # Create fulfillments with tracking number
+            fulfillments = create_fulfillments(
+                user=None,  # System-generated fulfillment
+                app=None,   # Plugin-generated fulfillment
+                order=order,
+                fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
+                manager=manager,
+                site_settings=site_settings,
+                notify_customer=True,
+                auto=True,
+                auto_approved=True,
+                allow_stock_to_be_exceeded=False,
+                tracking_number=tracking_number,
+            )
+
+        except Exception as e:
+            logger.exception(f"Failed to create fulfillment for USPS order {order.id}: {e}")
 
     def order_created(self, order, previous_value, **kwargs):
         """

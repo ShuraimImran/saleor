@@ -486,11 +486,11 @@ class UPSShippingPlugin(BasePlugin):
     # ----------------- UPS Rate (DAPI) -----------------
     def _ups_rate_request(
         self,
-        checkout,
         address,
         packaging_code: str,
         dims_cm: Dict[str, Any],
         total_weight_kg: float,
+        checkout,
     ) -> List[Dict[str, Any]]:
 
         token = self._ups_token()
@@ -713,7 +713,7 @@ class UPSShippingPlugin(BasePlugin):
             return previous_value or []
 
         packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
-        rates = self._ups_rate_request(checkout, address, packaging_code, dims_cm, total_weight_kg)
+        rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
 
         ups_methods: List[ShippingMethodData] = []
         for r in rates:
@@ -1082,11 +1082,72 @@ class UPSShippingPlugin(BasePlugin):
                 ])
                 order.save(update_fields=["private_metadata"])
 
-            logger.info(f"UPS plugin: Successfully created shipment for order {order.id}: {result}")
+            tracking_numbers = result.get("tracking_numbers", [])
+
+            if tracking_numbers:
+                # Create fulfillment with tracking number
+                self._create_order_fulfillment(order, tracking_numbers[0])
+            else:
+                logger.error(f"UPS shipment created for order {order.id} but no tracking number received")
+
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
                              self.PLUGIN_NAME, order.id, e)
         return previous_value
+
+    def _create_order_fulfillment(self, order, tracking_number: str):
+        """Create fulfillment for the order with tracking number from UPS shipment"""
+        try:
+            # Import required classes for fulfillment creation
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+            from collections import defaultdict
+            from uuid import UUID
+
+            # Build fulfillment line info from order lines and their warehouse allocations
+            fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+            for order_line in order.lines.all():
+                # Get allocations for this order line to determine which warehouse to fulfill from
+                allocations = order_line.allocations.all()
+                for allocation in allocations:
+                    if allocation.quantity_allocated > 0:
+                        warehouse_pk = allocation.stock.warehouse.pk
+                        fulfillment_lines_for_warehouses[warehouse_pk].append({
+                            "order_line": order_line,
+                            "quantity": allocation.quantity_allocated
+                        })
+
+            if not fulfillment_lines_for_warehouses:
+                logger.error(f"No warehouse allocations found for UPS order {order.id}")
+                return
+
+            # Get required objects for fulfillment creation
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            if not site_settings:
+                logger.error(f"No site settings found for UPS order {order.id} fulfillment")
+                return
+
+            # Create fulfillments with tracking number
+            fulfillments = create_fulfillments(
+                user=None,  # System-generated fulfillment
+                app=None,   # Plugin-generated fulfillment
+                order=order,
+                fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
+                manager=manager,
+                site_settings=site_settings,
+                notify_customer=True,
+                auto=True,
+                auto_approved=True,
+                allow_stock_to_be_exceeded=False,
+                tracking_number=tracking_number,
+            )
+
+        except Exception as e:
+            logger.exception(f"Failed to create fulfillment for UPS order {order.id}: {e}")
 
     def _should_handle_order(self, order) -> bool:
         """Check if this order should be handled by UPS plugin"""
@@ -1119,24 +1180,133 @@ class UPSShippingPlugin(BasePlugin):
         """
         return previous_value
 
+    def _predict_allocation_warehouse(self, checkout):
+        """Predict which warehouse will be allocated for this checkout using Saleor's exact allocation strategy"""
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return None
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country (exact same as Saleor)
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id')
+            )
+
+            if not stocks:
+                return None
+
+            # Get existing allocations (same as Saleor's allocation logic)
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    # Sort by available quantity (total - allocated)
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    # Sort by warehouse order within channel
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)  # Put unknown warehouses at end
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+            # Group stocks by variant (same as Saleor)
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Simulate allocation process for each checkout line
+            allocation_warehouse = None
+            for line_data in checkout_line_data:
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                # Find first stock that can fulfill this line (same logic as _create_allocations)
+                for stock_data in variant_stocks:
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+
+                    if quantity_available > 0:
+                        # This stock would be allocated from - get its warehouse
+                        from saleor.warehouse.models import Warehouse
+                        warehouse_id = stock_data['warehouse_id']
+                        allocation_warehouse = Warehouse.objects.filter(id=warehouse_id).first()
+                        break
+
+                # Use the first allocation found as the primary warehouse
+                if allocation_warehouse:
+                    break
+
+            return allocation_warehouse
+
+        except Exception as e:
+            logger.exception(f"Failed to predict allocation warehouse: {e}")
+
+        return None
+
     def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
-                # This is a checkout
-                lines = checkout_or_order.lines.all()
-                for line in lines:
-                    if hasattr(line, 'variant') and hasattr(line.variant, 'stocks'):
-                        stocks = line.variant.stocks.all()
-                        for stock in stocks:
-                            if hasattr(stock, 'warehouse'):
-                                warehouse = stock.warehouse
-                                return self._format_warehouse_as_shipper(warehouse)
+                # This is a checkout - predict which warehouse will be allocated
+                predicted_warehouse = self._predict_allocation_warehouse(checkout_or_order)
+                if predicted_warehouse:
+                    return self._format_warehouse_as_shipper(predicted_warehouse)
 
             # Handle order object
             elif hasattr(checkout_or_order, 'lines'):
-                # This is an order
                 lines = checkout_or_order.lines.all()
                 for line in lines:
                     if hasattr(line, 'allocations'):
@@ -1148,8 +1318,7 @@ class UPSShippingPlugin(BasePlugin):
 
             return None
 
-        except Exception as e:
-            logger.warning(f"Error extracting warehouse information: {e}")
+        except Exception:
             return None
 
     def _format_warehouse_as_shipper(self, warehouse) -> Dict[str, Any]:
