@@ -1926,6 +1926,17 @@ class USPSShippingPlugin(BasePlugin):
         warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
         logger.debug(f"USPS: Warehouse allocation prediction returned {len(warehouse_allocations)} warehouses")
 
+        if not warehouse_allocations:
+            # Fallback to single-warehouse logic
+            logger.info("USPS: No warehouse allocations found, falling back to single-warehouse logic")
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
+        # Optimize: If only one warehouse is involved, use single-warehouse logic for efficiency
+        if len(warehouse_allocations) == 1:
+            warehouse_id = list(warehouse_allocations.keys())[0]
+            logger.info(f"USPS: Only one warehouse involved ({warehouse_id}), using optimized single-warehouse logic")
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
         if len(warehouse_allocations) > 1:
             # Multi-warehouse scenario
             logger.info(f"USPS: Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
@@ -1996,88 +2007,96 @@ class USPSShippingPlugin(BasePlugin):
 
         else:
             # Single warehouse or fallback scenario
-            logger.info(f"USPS: Single warehouse or fallback scenario (found {len(warehouse_allocations)} warehouses)")
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
-            weight = 0
-            for line in checkout.lines.all():
-                variant = line.variant
-                quantity = line.quantity
-                variant_weight = line.variant.weight
+    def _get_single_warehouse_shipping_methods(self, checkout, previous_value):
+        """Single warehouse or fallback scenario"""
+        address = checkout.shipping_address
+        if not address:
+            return previous_value or []
 
-                if variant_weight:
-                    if hasattr(variant_weight, 'value'):
-                        weight_value = float(variant_weight.value)
-                        if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
-                            weight_value = weight_value / 1000
-                    else:
-                        weight_value = float(variant_weight)
+        logger.info(f"USPS: Single warehouse or fallback scenario")
 
-                    line_weight = quantity * weight_value
-                    weight += line_weight
+        weight = 0
+        for line in checkout.lines.all():
+            variant = line.variant
+            quantity = line.quantity
+            variant_weight = line.variant.weight
+
+            if variant_weight:
+                if hasattr(variant_weight, 'value'):
+                    weight_value = float(variant_weight.value)
+                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
+                        weight_value = weight_value / 1000
                 else:
-                    logger.info(f"No weight found for variant {variant.id}")
+                    weight_value = float(variant_weight)
 
-            weight = max(weight, 0.1)  # Minimum weight
+                line_weight = quantity * weight_value
+                weight += line_weight
+            else:
+                logger.info(f"No weight found for variant {variant.id}")
 
-            # Calculate package dimensions using smart packaging
-            packaging_type, package_dimensions = self._package_items_smart(checkout)
+        weight = max(weight, 0.1)  # Minimum weight
 
-            available_services = self._get_usps_rates(address, weight, packaging_type, package_dimensions, checkout)
+        # Calculate package dimensions using smart packaging
+        packaging_type, package_dimensions = self._package_items_smart(checkout)
 
-            usps_methods = []
-            for service in available_services:
-                service_type = service["service_type"]
-                service_name = service["service_name"]
-                rate = service["rate"]
-                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+        available_services = self._get_usps_rates(address, weight, packaging_type, package_dimensions, checkout)
 
-                usps_methods.append(
-                    ShippingMethodData(
-                        id=external_id,
-                        name=service_name,
-                        price=rate,
-                    )
+        usps_methods = []
+        for service in available_services:
+            service_type = service["service_type"]
+            service_name = service["service_name"]
+            rate = service["rate"]
+            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+
+            usps_methods.append(
+                ShippingMethodData(
+                    id=external_id,
+                    name=service_name,
+                    price=rate,
                 )
-                logger.info(f"Added USPS service: {service_name} - {rate}")
+            )
+            logger.info(f"Added USPS service: {service_name} - {rate}")
 
-            if not usps_methods:
-                logger.info("No USPS services available for this shipment")
+        if not usps_methods:
+            logger.info("No USPS services available for this shipment")
 
-            # Store single warehouse snapshot for later shipment creation
-            if available_services:
-                try:
-                    # Convert dimensions to inches for USPS snapshot with minimum dimensions
-                    weight_lbs = self._convert_kg_to_lbs(weight)
-                    if package_dimensions["units"] == "CM":
-                        package_dims_in = {
-                            "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
-                            "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
-                            "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
-                            "units": "IN"
-                        }
-                    else:
-                        package_dims_in = {
-                            "length": max(6, int(package_dimensions["length"])),
-                            "width": max(4, int(package_dimensions["width"])),
-                            "height": max(1, int(package_dimensions["height"])),
-                            "units": "IN"
-                        }
+        # Store single warehouse snapshot for later shipment creation
+        if available_services:
+            try:
+                # Convert dimensions to inches for USPS snapshot with minimum dimensions
+                weight_lbs = self._convert_kg_to_lbs(weight)
+                if package_dimensions["units"] == "CM":
+                    package_dims_in = {
+                        "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
+                        "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
+                        "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
+                        "units": "IN"
+                    }
+                else:
+                    package_dims_in = {
+                        "length": max(6, int(package_dimensions["length"])),
+                        "width": max(4, int(package_dimensions["width"])),
+                        "height": max(1, int(package_dimensions["height"])),
+                        "units": "IN"
+                    }
 
-                    # Cache single warehouse snapshot
-                    cache_key = self._get_cache_key(checkout)
-                    if cache_key:
-                        snapshot = {
-                            "type": "single_warehouse",
-                            "weight_lbs": weight_lbs,
-                            "packaging_type": packaging_type,
-                            "package_dims": package_dims_in,
-                            "rates": available_services,
-                        }
-                        cache.set(cache_key, snapshot, timeout=15 * 60)
-                except Exception as e:
-                    logger.error(f"Failed to cache USPS single warehouse snapshot: {e}")
+                # Cache single warehouse snapshot
+                cache_key = self._get_cache_key(checkout)
+                if cache_key:
+                    snapshot = {
+                        "type": "single_warehouse",
+                        "weight_lbs": weight_lbs,
+                        "packaging_type": packaging_type,
+                        "package_dims": package_dims_in,
+                        "rates": available_services,
+                    }
+                    cache.set(cache_key, snapshot, timeout=15 * 60)
+            except Exception as e:
+                logger.error(f"Failed to cache USPS single warehouse snapshot: {e}")
 
-            return (previous_value or []) + usps_methods
+        return (previous_value or []) + usps_methods
 
     def order_fully_paid(self, order, previous_value, **kwargs):
         """
@@ -2132,9 +2151,19 @@ class USPSShippingPlugin(BasePlugin):
             snapshot_type = snapshot.get('type', 'single_warehouse')
 
             if snapshot_type == 'multi_warehouse':
-                logger.info(f"USPS: Creating multi-warehouse shipments for order {order.id}")
                 warehouse_groups = snapshot.get('warehouse_groups', {})
                 logger.debug(f"USPS: Found {len(warehouse_groups)} warehouse groups for multi-warehouse order {order.id}")
+
+                # Optimize: If only one warehouse, use single-warehouse logic for efficiency
+                if len(warehouse_groups) == 1:
+                    warehouse_id = list(warehouse_groups.keys())[0]
+                    logger.info(f"USPS: Only one warehouse in multi-warehouse snapshot ({warehouse_id}), using single-warehouse logic for order {order.id}")
+                    result = self.create_shipment(order, selected_method_id, label_format="PDF")
+                    if result:
+                        logger.info(f"USPS single shipment created for order {order.id} with tracking: {result.get('tracking_number', 'N/A')}")
+                    return previous_value
+
+                logger.info(f"USPS: Creating multi-warehouse shipments for order {order.id}")
 
                 # Extract service type from method ID
                 service_type = self._parse_service_from_method_id(selected_method_id)

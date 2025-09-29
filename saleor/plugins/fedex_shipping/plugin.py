@@ -725,23 +725,23 @@ class FedExShippingPlugin(BasePlugin):
         url = f"{base_url}ship/v1/shipments"
 
         # --- shipper from warehouse (required) ---
-        if warehouse_override:
-            # Use specific warehouse for multi-warehouse shipments
-            try:
-                from saleor.warehouse.models import Warehouse
-                warehouse = Warehouse.objects.get(id=warehouse_override)
-                logger.info(f"FedEx: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse_override}) for order {order.id}")
-                shipper_from_warehouse = self._get_shipper_from_warehouse(order, warehouse)
-                logger.debug(f"FedEx: Retrieved shipper information from warehouse '{warehouse.name}'")
-            except Exception as e:
-                logger.error(f"FedEx: Failed to get warehouse {warehouse_override} for shipment: {e}")
-                raise RuntimeError(f"FedEx shipping requires valid warehouse information. Warehouse {warehouse_override} not found.")
-        else:
+        # if warehouse_override:
+        #     # Use specific warehouse for multi-warehouse shipments
+        #     try:
+        #         from saleor.warehouse.models import Warehouse
+        #         warehouse = Warehouse.objects.get(id=warehouse_override)
+        #         logger.info(f"FedEx: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse_override}) for order {order.id}")
+        #         shipper_from_warehouse = self._get_shipper_from_warehouse(order, warehouse)
+        #         logger.debug(f"FedEx: Retrieved shipper information from warehouse '{warehouse.name}'")
+        #     except Exception as e:
+        #         logger.error(f"FedEx: Failed to get warehouse {warehouse_override} for shipment: {e}")
+        #         raise RuntimeError(f"FedEx shipping requires valid warehouse information. Warehouse {warehouse_override} not found.")
+        # else:
             # Use default warehouse allocation logic
-            logger.debug(f"FedEx: Using default warehouse allocation logic for order {order.id} shipment")
-            shipper_from_warehouse = self._get_shipper_from_warehouse(order)
-            if shipper_from_warehouse:
-                logger.debug(f"FedEx: Retrieved shipper information from default warehouse allocation")
+        logger.debug(f"FedEx: Using default warehouse allocation logic for order {order.id} shipment")
+        shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+        if shipper_from_warehouse:
+            logger.debug(f"FedEx: Retrieved shipper information from default warehouse allocation")
 
         if not shipper_from_warehouse:
             logger.error(f"FedEx: No warehouse information found for order {order.id} shipment - cannot create shipper configuration")
@@ -939,6 +939,8 @@ class FedExShippingPlugin(BasePlugin):
             logger.debug("FedEx: No shipping address found, returning previous value")
             return previous_value or []
 
+        logger.debug(f"FedEx: Processing checkout for shipping to {address.country.code} {address.postal_code}")
+
         try:
             # Step 1: Predict multi-warehouse allocation
             warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
@@ -947,6 +949,12 @@ class FedExShippingPlugin(BasePlugin):
             if not warehouse_allocations:
                 # Fallback to single-warehouse logic
                 logger.info("FedEx: No warehouse allocations found, falling back to single-warehouse logic")
+                return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
+            # Optimize: If only one warehouse is involved, use single-warehouse logic for efficiency
+            if len(warehouse_allocations) == 1:
+                warehouse_id = list(warehouse_allocations.keys())[0]
+                logger.info(f"FedEx: Only one warehouse involved ({warehouse_id}), using optimized single-warehouse logic")
                 return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
             # Step 2: Group items by warehouse with packaging calculations
@@ -998,6 +1006,10 @@ class FedExShippingPlugin(BasePlugin):
             )
         except Exception as e:
             logger.error(f"Failed to cache multi-warehouse snapshot: {e}")
+
+        logger.info(f"FedEx: Returning {len(fedex_methods)} shipping methods for multi-warehouse checkout {checkout.token}")
+        for method in fedex_methods:
+            logger.debug(f"FedEx: Method {method.name}: {method.price}")
 
         return (previous_value or []) + fedex_methods
 
@@ -1056,6 +1068,10 @@ class FedExShippingPlugin(BasePlugin):
             )
         except Exception:
             pass
+
+        logger.info(f"FedEx: Returning {len(fedex_methods)} shipping methods for single-warehouse checkout {checkout.token}")
+        for method in fedex_methods:
+            logger.debug(f"FedX: Method {method.name}: {method.price}")
 
         return (previous_value or []) + fedex_methods
 
@@ -1897,8 +1913,17 @@ class FedExShippingPlugin(BasePlugin):
 
             # Handle order object
             elif hasattr(checkout_or_order, 'lines'):
+                
                 lines = checkout_or_order.lines.all()
                 for line in lines:
+                    logger.info(
+                        f"FedEx: Order line {getattr(line, 'id', None)} allocated warehouses: " +
+                        ", ".join(
+                            f"Warehouse {allocation.stock.warehouse.id} - Product {getattr(line.variant, 'sku', None)} (Variant ID: {line.variant.id}), Quantity: {allocation.quantity_allocated}"
+                            for allocation in getattr(line, 'allocations', []).all()
+                            if hasattr(allocation, 'stock') and hasattr(allocation.stock, 'warehouse')
+                        )
+                    )
                     if hasattr(line, 'allocations'):
                         allocations = line.allocations.all()
                         for allocation in allocations:
@@ -2030,12 +2055,22 @@ class FedExShippingPlugin(BasePlugin):
             logger.info(f"FedEx: Processing order {order.id} with snapshot type: {snapshot_type}")
 
             if snapshot_type == 'multi_warehouse' or snapshot.get('multi_warehouse'):
-                logger.info(f"FedEx: Creating multi-warehouse shipments for order {order.id}")
                 warehouse_groups = snapshot.get('warehouse_groups', {})
                 logger.debug(f"FedEx: Found {len(warehouse_groups)} warehouse groups for multi-warehouse order {order.id}")
 
+                # Optimize: If only one warehouse, use single-warehouse logic for efficiency
+                if len(warehouse_groups) == 1:
+                    warehouse_id = list(warehouse_groups.keys())[0]
+                    logger.info(f"FedEx: Only one warehouse in multi-warehouse snapshot ({warehouse_id}), using single-warehouse logic for order {order.id}")
+                    result = self.create_shipment(order, selected_method_id, label_format="PNG")
+                    if result:
+                        logger.info(f"FedEx single shipment created for order {order.id} with tracking: {result.get('tracking_number', 'N/A')}")
+                    return previous_value
+
+                logger.info(f"FedEx: Creating multi-warehouse shipments for order {order.id}")
+
                 # Create multiple shipments for different warehouses
-                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, snapshot)
+                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, "PNG")
 
                 # Store all shipment results
                 if hasattr(order, "store_value_in_private_metadata") and shipment_results:

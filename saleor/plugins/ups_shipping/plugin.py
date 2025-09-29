@@ -721,6 +721,17 @@ class UPSShippingPlugin(BasePlugin):
         warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
         logger.debug(f"UPS: Warehouse allocation prediction returned {len(warehouse_allocations)} warehouses")
 
+        if not warehouse_allocations:
+            # Fallback to single-warehouse logic
+            logger.info("UPS: No warehouse allocations found, falling back to single-warehouse logic")
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
+        # Optimize: If only one warehouse is involved, use single-warehouse logic for efficiency
+        if len(warehouse_allocations) == 1:
+            warehouse_id = list(warehouse_allocations.keys())[0]
+            logger.info(f"UPS: Only one warehouse involved ({warehouse_id}), using optimized single-warehouse logic")
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
         if len(warehouse_allocations) > 1:
             # Multi-warehouse scenario
             logger.info(f"UPS: Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
@@ -771,36 +782,44 @@ class UPSShippingPlugin(BasePlugin):
 
         else:
             # Single warehouse or fallback scenario
-            logger.info(f"UPS: Single warehouse or fallback scenario (found {len(warehouse_allocations)} warehouses)")
-            packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
-            rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
-            ups_methods: List[ShippingMethodData] = []
-            for r in rates:
-                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{r['service_code']}")
-                ups_methods.append(
-                    ShippingMethodData(
-                        id=external_id,
-                        name=r["service_name"],
-                        price=r["rate"],
-                    )
+    def _get_single_warehouse_shipping_methods(self, checkout, previous_value):
+        """Single warehouse or fallback scenario"""
+        address = checkout.shipping_address
+        if not address:
+            return previous_value or []
+
+        logger.info(f"UPS: Single warehouse or fallback scenario")
+        packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
+        rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
+
+        ups_methods: List[ShippingMethodData] = []
+        for r in rates:
+            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{r['service_code']}")
+            ups_methods.append(
+                ShippingMethodData(
+                    id=external_id,
+                    name=r["service_name"],
+                    price=r["rate"],
                 )
+            )
 
-            # Cache single warehouse snapshot
-            try:
-                cache_key = self._get_cache_key(checkout)
-                if cache_key:
-                    snapshot = {
-                        "type": "single_warehouse",
-                        "packaging_type": packaging_code,
-                        "dims_cm": dims_cm,
-                        "total_weight_kg": float(total_weight_kg),
-                    }
-                    cache.set(cache_key, snapshot, timeout=15 * 60)
-            except Exception as e:
-                logger.warning(f"UPS single warehouse snapshot capture failed: {e}")
+        # Cache single warehouse snapshot
+        try:
+            cache_key = self._get_cache_key(checkout)
+            if cache_key:
+                snapshot = {
+                    "type": "single_warehouse",
+                    "packaging_type": packaging_code,
+                    "dims_cm": dims_cm,
+                    "total_weight_kg": float(total_weight_kg),
+                }
+                cache.set(cache_key, snapshot, timeout=15 * 60)
+        except Exception as e:
+            logger.warning(f"UPS single warehouse snapshot capture failed: {e}")
 
-            return (previous_value or []) + ups_methods
+        return (previous_value or []) + ups_methods
 
     # ----------------- Shipment creation -----------------
     def _is_sandbox(self) -> bool:
@@ -882,19 +901,19 @@ class UPSShippingPlugin(BasePlugin):
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
         url = f"{base}/api/shipments/v2403/ship"
 
-        if warehouse:
-            logger.info(f"UPS: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse.id}) for order {order.id}")
-            shipper = self._get_shipper_from_warehouse(order, warehouse)
-            if shipper:
-                logger.debug(f"UPS: Retrieved shipper information from warehouse '{warehouse.name}'")
-            else:
-                logger.warning(f"UPS: Failed to get shipper from warehouse '{warehouse.name}', falling back to default")
-                shipper = self._shipper_conf(order)
-        else:
-            logger.debug(f"UPS: Using default warehouse allocation logic for order {order.id} shipment")
-            shipper = self._get_shipper_from_warehouse(order) or self._shipper_conf(order)
-            if shipper:
-                logger.debug(f"UPS: Retrieved shipper information from default warehouse allocation")
+        # if warehouse:
+        #     logger.info(f"UPS: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse.id}) for order {order.id}")
+        #     shipper = self._get_shipper_from_warehouse(order, warehouse)
+        #     if shipper:
+        #         logger.debug(f"UPS: Retrieved shipper information from warehouse '{warehouse.name}'")
+        #     else:
+        #         logger.warning(f"UPS: Failed to get shipper from warehouse '{warehouse.name}', falling back to default")
+        #         shipper = self._shipper_conf(order)
+        # else:
+        logger.debug(f"UPS: Using default warehouse allocation logic for order {order.id} shipment")
+        shipper = self._get_shipper_from_warehouse(order) or self._shipper_conf(order)
+        if shipper:
+            logger.debug(f"UPS: Retrieved shipper information from default warehouse allocation")
 
         recipient = self._recipient_from_order(order)
 
@@ -1176,10 +1195,21 @@ class UPSShippingPlugin(BasePlugin):
             snapshot_type = snapshot.get('type', 'single_warehouse')
 
             if snapshot_type == 'multi_warehouse':
+                warehouse_groups = snapshot.get('warehouse_groups', {})
+                logger.debug(f"UPS: Found {len(warehouse_groups)} warehouse groups for multi-warehouse order {order.id}")
+
+                # Optimize: If only one warehouse, use single-warehouse logic for efficiency
+                if len(warehouse_groups) == 1:
+                    warehouse_id = list(warehouse_groups.keys())[0]
+                    logger.info(f"UPS: Only one warehouse in multi-warehouse snapshot ({warehouse_id}), using single-warehouse logic for order {order.id}")
+                    result = self.create_shipment(order, selected_method_id, label_format="PNG")
+                    if result:
+                        logger.info(f"UPS single shipment created for order {order.id} with tracking: {result.get('tracking_number', 'N/A')}")
+                    return previous_value
+
                 logger.info(f"UPS plugin: Creating multi-warehouse shipments for order {order.id}")
 
                 # Create multiple shipments for different warehouses
-                warehouse_groups = snapshot.get('warehouse_groups', {})
                 shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, snapshot)
 
                 # Store all shipment results
