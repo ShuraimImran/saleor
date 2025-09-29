@@ -788,18 +788,76 @@ class USPSShippingPlugin(BasePlugin):
 
             # Handle order object
             elif hasattr(checkout_or_order, 'lines'):
-                lines = checkout_or_order.lines.all()
-                for line in lines:
-                    if hasattr(line, 'allocations'):
-                        allocations = line.allocations.all()
-                        for allocation in allocations:
-                            if hasattr(allocation, 'stock') and hasattr(allocation.stock, 'warehouse'):
-                                warehouse = allocation.stock.warehouse
-                                return self._format_warehouse_as_shipper(warehouse)
+                # Use the same allocation strategy logic as during checkout
+                primary_warehouse = self._get_primary_allocation_warehouse(checkout_or_order)
+                if primary_warehouse:
+                    return self._format_warehouse_as_shipper(primary_warehouse)
 
             return None
 
         except Exception:
+            return None
+
+    def _get_primary_allocation_warehouse(self, order):
+        """Get the primary warehouse for order fulfillment using the same strategy as allocation"""
+        try:
+            from saleor.warehouse.models import ChannelWarehouse
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+
+            # Get the channel allocation strategy
+            channel = order.channel
+            allocation_strategy = channel.allocation_strategy
+
+            # Get all allocations from the order, grouped by warehouse
+            warehouse_allocations = defaultdict(int)
+            all_warehouses = {}
+
+            for line in order.lines.all():
+                allocations = line.allocations.all().select_related('stock__warehouse')
+                for allocation in allocations:
+                    warehouse = allocation.stock.warehouse
+                    warehouse_id = warehouse.id
+                    warehouse_allocations[warehouse_id] += allocation.quantity_allocated
+                    all_warehouses[warehouse_id] = warehouse
+
+            if not warehouse_allocations:
+                return None
+
+            # Apply the same strategy used during checkout
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                # Find warehouse with highest allocated quantity (most stock was available)
+                primary_warehouse_id = max(warehouse_allocations.keys(), key=lambda wid: warehouse_allocations[wid])
+            elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                # Use the warehouse ordering from channel
+                channel_warehouse_ids = list(
+                    ChannelWarehouse.objects.filter(channel_id=channel.id)
+                    .values_list('warehouse_id', flat=True)
+                )
+                
+                # Find the first warehouse in the channel order that has allocations
+                primary_warehouse_id = None
+                for warehouse_id in channel_warehouse_ids:
+                    if warehouse_id in warehouse_allocations:
+                        primary_warehouse_id = warehouse_id
+                        break
+                
+                # Fallback to first warehouse with allocations if none found in channel order
+                if primary_warehouse_id is None:
+                    primary_warehouse_id = list(warehouse_allocations.keys())[0]
+            else:
+                # Default: use first warehouse with allocations
+                primary_warehouse_id = list(warehouse_allocations.keys())[0]
+
+            return all_warehouses.get(primary_warehouse_id)
+
+        except Exception as e:
+            logger.warning(f"Failed to determine primary allocation warehouse for order {order.id}: {e}")
+            # Fallback to first allocation found
+            for line in order.lines.all():
+                allocations = line.allocations.all().select_related('stock__warehouse')
+                for allocation in allocations:
+                    return allocation.stock.warehouse
             return None
 
     def _format_warehouse_as_shipper(self, warehouse) -> Dict[str, Any]:
