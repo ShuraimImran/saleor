@@ -714,6 +714,7 @@ class FedExShippingPlugin(BasePlugin):
         total_weight_kg: float,
         is_fedex_one_rate: bool = False,
         label_format: str = "PNG",
+        warehouse_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         token = self._get_fedex_access_token()
         if not token:
@@ -724,7 +725,18 @@ class FedExShippingPlugin(BasePlugin):
         url = f"{base_url}ship/v1/shipments"
 
         # --- shipper from warehouse (required) ---
-        shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+        if warehouse_override:
+            # Use specific warehouse for multi-warehouse shipments
+            try:
+                from saleor.warehouse.models import Warehouse
+                warehouse = Warehouse.objects.get(id=warehouse_override)
+                shipper_from_warehouse = self._get_shipper_from_warehouse(order, warehouse)
+            except Exception as e:
+                logger.error(f"Failed to get warehouse {warehouse_override} for FedEx shipment: {e}")
+                raise RuntimeError(f"FedEx shipping requires valid warehouse information. Warehouse {warehouse_override} not found.")
+        else:
+            # Use default warehouse allocation logic
+            shipper_from_warehouse = self._get_shipper_from_warehouse(order)
 
         if not shipper_from_warehouse:
             logger.error("No warehouse information found for FedEx shipment - cannot create shipper configuration")
@@ -849,6 +861,7 @@ class FedExShippingPlugin(BasePlugin):
         selected_method_id: str,
         label_format: str = "PNG",
         snapshot_override: Optional[Dict[str, Any]] = None,
+        warehouse_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Create a FedEx shipment/label using the stored rate snapshot or order data.
@@ -873,7 +886,7 @@ class FedExShippingPlugin(BasePlugin):
         is_fedex_one_rate = snap.get("is_fedex_one_rate", False)
 
         # proceed with Ship API
-        return self._fedex_ship(order, service_type, packaging_type, dims_cm, total_weight_kg, is_fedex_one_rate, label_format)
+        return self._fedex_ship(order, service_type, packaging_type, dims_cm, total_weight_kg, is_fedex_one_rate, label_format, warehouse_override)
 
     def _create_snapshot_from_order(self, order) -> Optional[Dict[str, Any]]:
         """Create a shipping snapshot from order data using same logic as checkout"""
@@ -919,29 +932,31 @@ class FedExShippingPlugin(BasePlugin):
         if not address:
             return previous_value or []
 
-        weight = 0
-        for line in checkout.lines.all():
-            variant = line.variant
-            quantity = line.quantity
-            variant_weight = line.variant.weight
-            
-            
-            if variant_weight:
-                if hasattr(variant_weight, 'value'):
-                    weight_value = float(variant_weight.value)
-                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
-                        weight_value = weight_value / 1000
-                else:
-                    weight_value = float(variant_weight)
-                
-                weight += quantity * weight_value
-        
-        weight = max(weight, 0.1)
+        try:
+            # Step 1: Predict multi-warehouse allocation
+            warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
 
-        # Calculate package dimensions using smart packaging
-        packaging_type, package_dimensions = self._package_items_smart(checkout)
+            if not warehouse_allocations:
+                # Fallback to single-warehouse logic
+                return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
-        available_services = self._get_all_fedex_rates(address, weight, packaging_type, package_dimensions, checkout)
+            # Step 2: Group items by warehouse with packaging calculations
+            warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
+
+            if not warehouse_groups:
+                # Fallback to single-warehouse logic
+                return self._get_single_warehouse_shipping_methods(checkout, previous_value)
+
+            # Step 3: Get rates for each warehouse group
+            warehouse_rates = self._get_rates_for_warehouse_groups(address, warehouse_groups, checkout)
+
+            # Step 4: Aggregate rates by service type
+            available_services = self._aggregate_rates_by_service(warehouse_rates)
+
+        except Exception as e:
+            logger.error(f"Multi-warehouse rate calculation failed: {e}")
+            # Fallback to single-warehouse logic
+            return self._get_single_warehouse_shipping_methods(checkout, previous_value)
         
         fedex_methods = []
         for service in available_services:
@@ -959,7 +974,64 @@ class FedExShippingPlugin(BasePlugin):
                 )
             )
 
-        # Store snapshot for later shipment creation (reuse already calculated values)
+        # Store multi-warehouse snapshot for later shipment creation
+        try:
+            self._cache_multi_warehouse_snapshot(
+                checkout=checkout,
+                warehouse_groups=warehouse_groups,
+                warehouse_rates=warehouse_rates,
+                aggregated_rates=available_services,
+            )
+        except Exception as e:
+            logger.error(f"Failed to cache multi-warehouse snapshot: {e}")
+
+        return (previous_value or []) + fedex_methods
+
+    def _get_single_warehouse_shipping_methods(self, checkout, previous_value):
+        """Fallback to original single-warehouse logic"""
+        address = checkout.shipping_address
+        if not address:
+            return previous_value or []
+
+        weight = 0
+        for line in checkout.lines.all():
+            variant = line.variant
+            quantity = line.quantity
+            variant_weight = line.variant.weight
+
+            if variant_weight:
+                if hasattr(variant_weight, 'value'):
+                    weight_value = float(variant_weight.value)
+                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
+                        weight_value = weight_value / 1000
+                else:
+                    weight_value = float(variant_weight)
+
+                weight += quantity * weight_value
+
+        weight = max(weight, 0.1)
+
+        # Calculate package dimensions using smart packaging
+        packaging_type, package_dimensions = self._package_items_smart(checkout)
+
+        available_services = self._get_all_fedex_rates(address, weight, packaging_type, package_dimensions, checkout)
+
+        fedex_methods = []
+        for service in available_services:
+            service_type = service["service_type"]
+            service_name = service["service_name"]
+            rate = service["rate"]
+            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type}")
+
+            fedex_methods.append(
+                ShippingMethodData(
+                    id=external_id,
+                    name=service_name,
+                    price=rate,
+                )
+            )
+
+        # Store single-warehouse snapshot
         try:
             self._cache_rate_snapshot(
                 checkout=checkout,
@@ -971,9 +1043,236 @@ class FedExShippingPlugin(BasePlugin):
         except Exception:
             pass
 
-
         return (previous_value or []) + fedex_methods
 
+    def _cache_multi_warehouse_snapshot(self, checkout, warehouse_groups, warehouse_rates, aggregated_rates):
+        """Cache multi-warehouse rate snapshot for later shipment creation"""
+        cache_key = self._get_cache_key(checkout)
+        if not cache_key:
+            return
+
+        # Build detailed snapshot with warehouse breakdown
+        by_code = {
+            r["service_type"]: {
+                "service_name": r["service_name"],
+                "amount": str(r["rate"].amount),
+                "currency": str(r["rate"].currency),
+                "warehouse_breakdown": r.get("warehouse_breakdown", {})
+            }
+            for r in aggregated_rates
+        }
+
+        snapshot = {
+            "multi_warehouse": True,
+            "warehouse_groups": {
+                str(wid): {
+                    "packaging_type": group_data["packaging_type"],
+                    "package_dims": group_data["package_dims"],
+                    "total_weight_kg": group_data["total_weight_kg"],
+                    "allocated_items": [
+                        {
+                            "variant_id": item["variant"].id,
+                            "quantity": item["quantity"],
+                            "weight_kg": item["weight_kg"],
+                            "dimensions_cm": item["dimensions_cm"]
+                        } for item in group_data["allocated_items"]
+                    ]
+                }
+                for wid, group_data in warehouse_groups.items()
+            },
+            "warehouse_rates": {
+                str(wid): [
+                    {
+                        "service_type": rate["service_type"],
+                        "service_name": rate["service_name"],
+                        "amount": str(rate["rate"].amount),
+                        "currency": str(rate["rate"].currency)
+                    } for rate in rates
+                ]
+                for wid, rates in warehouse_rates.items()
+            },
+            "rates_by_service": by_code,
+        }
+
+        # Store in cache for 15 minutes
+        cache.set(cache_key, snapshot, timeout=15 * 60)
+
+    def _create_shipments_for_warehouses(self, order, selected_method_id: str, label_format: str = "PNG") -> List[Dict[str, Any]]:
+        """Create separate FedEx shipments for each warehouse that has allocations
+        Returns: [{'warehouse_id': int, 'shipment_result': {...}}]
+        """
+        try:
+            # Get warehouse allocations from order
+            warehouse_allocations = self._get_warehouse_allocations_from_order(order)
+            if not warehouse_allocations:
+                logger.error(f"No warehouse allocations found for multi-warehouse order {order.id}")
+                return []
+
+            shipment_results = []
+
+            # Load snapshot to get warehouse-specific packaging/rate information
+            snap = self._load_snapshot_from_order(order)
+            service_type = self._parse_service_from_method_id(selected_method_id)
+
+            for warehouse_id, allocation_data in warehouse_allocations.items():
+                try:
+                    # Get warehouse-specific data from snapshot if available
+                    if snap and snap.get("multi_warehouse") and str(warehouse_id) in snap.get("warehouse_groups", {}):
+                        warehouse_group = snap["warehouse_groups"][str(warehouse_id)]
+                        packaging_type = warehouse_group["packaging_type"]
+                        package_dimensions = warehouse_group["package_dims"]
+                        total_weight_kg = warehouse_group["total_weight_kg"]
+                    else:
+                        # Fallback: calculate packaging for this warehouse's items
+                        packaging_type, package_dimensions = self._calculate_packaging_for_allocation(allocation_data)
+                        total_weight_kg = sum(item["weight_kg"] * item["quantity"] for item in allocation_data)
+
+                    # Create shipment for this warehouse
+                    shipment_result = self.create_shipment(
+                        order=order,
+                        selected_method_id=selected_method_id,
+                        label_format=label_format,
+                        warehouse_override=warehouse_id,
+                        snapshot_override={
+                            "packaging_type": packaging_type,
+                            "package_dimensions": package_dimensions,
+                            "total_weight_kg": total_weight_kg,
+                        }
+                    )
+
+                    shipment_results.append({
+                        "warehouse_id": warehouse_id,
+                        "shipment_result": shipment_result,
+                        "tracking_numbers": shipment_result.get("tracking_numbers", [])
+                    })
+
+                except Exception as e:
+                    logger.error(f"Failed to create shipment for warehouse {warehouse_id}: {e}")
+                    # Continue with other warehouses even if one fails
+
+            return shipment_results
+
+        except Exception as e:
+            logger.exception(f"Failed to create multi-warehouse shipments: {e}")
+            return []
+
+    def _get_warehouse_allocations_from_order(self, order) -> Dict[int, List[Dict]]:
+        """Get actual warehouse allocations from order
+        Returns: {warehouse_id: [{'variant': variant, 'quantity': int, 'weight_kg': float, 'dimensions_cm': dict}]}
+        """
+        try:
+            warehouse_allocations = defaultdict(list)
+
+            # Get all dimensions for variants in this order
+            variants = [line.variant for line in order.lines.all()]
+            all_dimensions = self._get_all_variant_dimensions_bulk_from_variants(variants)
+
+            for order_line in order.lines.all():
+                allocations = order_line.allocations.all()
+                for allocation in allocations:
+                    if allocation.quantity_allocated > 0:
+                        variant = order_line.variant
+                        warehouse_id = allocation.stock.warehouse.id
+
+                        # Get variant weight
+                        variant_weight = variant.weight
+                        if variant_weight:
+                            if hasattr(variant_weight, "value"):
+                                weight_value = float(variant_weight.value)
+                                if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                                    weight_value = weight_value / 1000.0
+                            else:
+                                weight_value = float(variant_weight)
+                            weight_kg = float(weight_value)
+                        else:
+                            weight_kg = 0.1
+
+                        # Get variant dimensions
+                        dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
+                        length_cm = dimensions_cm["length"] or 15.0
+                        width_cm = dimensions_cm["width"] or 15.0
+                        height_cm = dimensions_cm["height"] or 2.5
+
+                        # Normalize dimensions
+                        length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
+                        warehouse_allocations[warehouse_id].append({
+                            'variant': variant,
+                            'quantity': allocation.quantity_allocated,
+                            'weight_kg': weight_kg,
+                            'dimensions_cm': {
+                                'length': length_cm,
+                                'width': width_cm,
+                                'height': height_cm
+                            }
+                        })
+
+            return dict(warehouse_allocations)
+
+        except Exception as e:
+            logger.exception(f"Failed to get warehouse allocations from order: {e}")
+            return {}
+
+    def _get_all_variant_dimensions_bulk_from_variants(self, variants):
+        """Get dimensions for variants (helper for order processing)"""
+        if not variants:
+            return {}
+
+        attribute_map = {'length_in', 'width_in', 'height_in'}
+
+        variants_with_attrs = type(variants[0]).objects.filter(
+            id__in=[v.id for v in variants]
+        ).prefetch_related(
+            'attributes__assignment__attribute',
+            'attributes__values'
+        )
+
+        variant_dimensions = {}
+        for variant in variants_with_attrs:
+            dimensions = {'length': 0.0, 'width': 0.0, 'height': 0.0}
+
+            for attr in variant.attributes.all():
+                slug = attr.assignment.attribute.slug
+                if slug in attribute_map:
+                    value = attr.values.first()
+                    if value and value.name:
+                        try:
+                            dim_name = slug.replace('_in', '')
+                            inches_value = float(value.name)
+                            dimensions[dim_name] = self._convert_inches_to_cm(inches_value)
+                        except (ValueError, TypeError):
+                            pass
+
+            variant_dimensions[variant.id] = dimensions
+
+        return variant_dimensions
+
+    def _calculate_packaging_for_allocation(self, allocation_data: List[Dict]) -> tuple[str, Dict]:
+        """Calculate packaging for allocation data (fallback when no snapshot available)"""
+        if not allocation_data:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # Convert allocation data to items format
+        items = []
+        total_weight_kg = 0.0
+
+        for item in allocation_data:
+            dimensions_cm = item['dimensions_cm']
+            weight_kg = item['weight_kg']
+            quantity = item['quantity']
+
+            total_weight_kg += weight_kg * quantity
+
+            items.append({
+                'length': dimensions_cm['length'],
+                'width': dimensions_cm['width'],
+                'height': dimensions_cm['height'],
+                'weight': weight_kg,
+                'quantity': quantity,
+                'variant_id': item['variant'].id,
+            })
+
+        return self._calculate_packaging_for_items(items, total_weight_kg)
 
     def _get_selected_method_id_from_order(self, order) -> Optional[str]:
         """Get shipping method identifier from order - try method ID first, then fall back to shipping method name"""
@@ -1184,9 +1483,376 @@ class FedExShippingPlugin(BasePlugin):
 
         return None
 
+    def _predict_multi_warehouse_allocation(self, checkout) -> Dict[int, List[Dict]]:
+        """Predict which products will be allocated to which warehouses using Saleor's allocation strategy
+        Returns: {warehouse_id: [{'variant': variant, 'quantity': int, 'weight_kg': float, 'dimensions_cm': dict}]}
+        """
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation, Warehouse
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return {}
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id')
+            )
+
+            if not stocks:
+                return {}
+
+            # Get existing allocations
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+            # Group stocks by variant
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Get dimensions for all variants
+            all_dimensions = self._get_all_variant_dimensions_bulk(checkout)
+
+            # Simulate Saleor's allocation process for each checkout line
+            warehouse_allocations = defaultdict(list)
+
+            for line_data in checkout_line_data:
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get variant weight
+                variant_weight = variant.weight
+                if variant_weight:
+                    if hasattr(variant_weight, "value"):
+                        weight_value = float(variant_weight.value)
+                        if hasattr(variant_weight, "unit") and "g" in str(variant_weight.unit).lower():
+                            weight_value = weight_value / 1000.0
+                    else:
+                        weight_value = float(variant_weight)
+                    weight_kg = float(weight_value)
+                else:
+                    weight_kg = 0.1
+
+                # Get variant dimensions
+                dimensions_cm = all_dimensions.get(variant.id, {"length": 0.0, "width": 0.0, "height": 0.0})
+                length_cm = dimensions_cm["length"] or 15.0
+                width_cm = dimensions_cm["width"] or 15.0
+                height_cm = dimensions_cm["height"] or 2.5
+
+                # Normalize dimensions (L >= W >= H)
+                length_cm, width_cm, height_cm = sorted([length_cm, width_cm, height_cm], reverse=True)
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                quantity_remaining = quantity_needed
+
+                # Allocate across multiple warehouses if needed (same logic as Saleor)
+                for stock_data in variant_stocks:
+                    if quantity_remaining <= 0:
+                        break
+
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+
+                    if quantity_available > 0:
+                        # Allocate what we can from this warehouse
+                        quantity_to_allocate = min(quantity_remaining, quantity_available)
+
+                        warehouse_id = stock_data['warehouse_id']
+                        warehouse_allocations[warehouse_id].append({
+                            'variant': variant,
+                            'quantity': quantity_to_allocate,
+                            'weight_kg': weight_kg,
+                            'dimensions_cm': {
+                                'length': length_cm,
+                                'width': width_cm,
+                                'height': height_cm
+                            }
+                        })
+
+                        # Update tracking for next iterations
+                        quantity_allocation_for_stocks[stock_data['pk']] += quantity_to_allocate
+                        quantity_remaining -= quantity_to_allocate
+
+            return dict(warehouse_allocations)
+
+        except Exception as e:
+            logger.exception(f"Failed to predict multi-warehouse allocation: {e}")
+            return {}
+
+    def _group_items_by_warehouse(self, warehouse_allocations: Dict[int, List[Dict]]) -> Dict[int, Dict[str, Any]]:
+        """Group items by warehouse and calculate packaging/weight for each warehouse
+        Returns: {warehouse_id: {'items': [...], 'total_weight_kg': float, 'packaging_type': str, 'package_dims': dict}}
+        """
+        try:
+            warehouse_groups = {}
+
+            for warehouse_id, allocated_items in warehouse_allocations.items():
+                if not allocated_items:
+                    continue
+
+                # Build items list for this warehouse
+                items = []
+                total_weight_kg = 0.0
+
+                for item in allocated_items:
+                    variant = item['variant']
+                    quantity = item['quantity']
+                    weight_kg = item['weight_kg']
+                    dimensions_cm = item['dimensions_cm']
+
+                    total_weight_kg += weight_kg * quantity
+
+                    # Create item for packaging calculation
+                    items.append({
+                        'length': dimensions_cm['length'],
+                        'width': dimensions_cm['width'],
+                        'height': dimensions_cm['height'],
+                        'weight': weight_kg,
+                        'quantity': quantity,
+                        'variant_id': variant.id,
+                    })
+
+                # Use smart packaging to determine best packaging for this warehouse
+                packaging_type, package_dims = self._calculate_packaging_for_items(items, total_weight_kg)
+
+                warehouse_groups[warehouse_id] = {
+                    'items': items,
+                    'allocated_items': allocated_items,  # Keep original allocation data
+                    'total_weight_kg': total_weight_kg,
+                    'packaging_type': packaging_type,
+                    'package_dims': package_dims,
+                }
+
+            return warehouse_groups
+
+        except Exception as e:
+            logger.exception(f"Failed to group items by warehouse: {e}")
+            return {}
+
+    def _calculate_packaging_for_items(self, items: List[Dict], total_weight_kg: float) -> tuple[str, Dict]:
+        """Calculate packaging for a specific set of items (extracted from _package_items_smart logic)"""
+        if not items:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # FedEx One Rate path for lightweight packages
+        if total_weight_kg <= 22.6796:  # ~50 lb
+            combined_length = 0.0
+            combined_width = 0.0
+            combined_height = 0.0
+            combined_weight = 0.0
+
+            for it in items:
+                q = it["quantity"]
+                combined_length = max(combined_length, it["length"])
+                combined_width = max(combined_width, it["width"])
+                combined_height += it["height"] * q
+                combined_weight += it["weight"] * q
+
+            combined_item = {
+                "length": combined_length,
+                "width": combined_width,
+                "height": combined_height,
+                "weight": combined_weight,
+            }
+
+            best_box_type = self._find_best_fedex_box(combined_item)
+            if best_box_type:
+                box_info = self.FEDEX_ONE_RATE_BOXES[best_box_type]
+                return best_box_type, {
+                    "length": int(box_info["length"]),
+                    "width": int(box_info["width"]),
+                    "height": int(box_info["height"]),
+                    "units": "CM",
+                }
+
+        # Fallback: YOUR_PACKAGING with normalized aggregation
+        total_length = 0.0
+        total_width = 0.0
+        total_height = 0.0
+
+        for it in items:
+            q = it["quantity"]
+            total_length = max(total_length, it["length"])
+            total_width = max(total_width, it["width"])
+            total_height += it["height"] * q
+
+        if total_length == 0 or total_width == 0 or total_height == 0:
+            return "YOUR_PACKAGING", {"length": 30, "width": 30, "height": 15, "units": "CM"}
+
+        # Clamp to FedEx limits
+        from math import ceil
+        final_length = max(15, min(274, int(ceil(total_length))))
+        final_width = max(15, min(274, int(ceil(total_width))))
+        final_height = max(3, min(274, int(ceil(total_height))))
+
+        return "YOUR_PACKAGING", {
+            "length": final_length,
+            "width": final_width,
+            "height": final_height,
+            "units": "CM",
+        }
+
+    def _get_rates_for_warehouse_groups(self, address, warehouse_groups: Dict[int, Dict[str, Any]], checkout) -> Dict[int, List[Dict[str, Any]]]:
+        """Get FedEx rates for each warehouse group separately
+        Returns: {warehouse_id: [{'service_type': str, 'service_name': str, 'rate': Money}]}
+        """
+        try:
+            from saleor.warehouse.models import Warehouse
+
+            warehouse_rates = {}
+
+            for warehouse_id, group_data in warehouse_groups.items():
+                try:
+                    # Get warehouse object for shipper information
+                    warehouse = Warehouse.objects.filter(id=warehouse_id).first()
+                    if not warehouse:
+                        logger.error(f"Warehouse {warehouse_id} not found")
+                        continue
+
+                    # Create a mock checkout-like object for this warehouse group
+                    warehouse_checkout_context = {
+                        'warehouse': warehouse,
+                        'group_data': group_data,
+                        'address': checkout.shipping_address,
+                        'channel': checkout.channel
+                    }
+
+                    # Get rates for this warehouse group
+                    rates = self._get_all_fedex_rates(
+                        address=address,
+                        weight_kg=group_data['total_weight_kg'],
+                        packaging_type=group_data['packaging_type'],
+                        package_dimensions=group_data['package_dims'],
+                        checkout=warehouse_checkout_context
+                    )
+
+                    warehouse_rates[warehouse_id] = rates
+
+                except Exception as e:
+                    logger.error(f"Failed to get rates for warehouse {warehouse_id}: {e}")
+                    warehouse_rates[warehouse_id] = []
+
+            return warehouse_rates
+
+        except Exception as e:
+            logger.exception(f"Failed to get rates for warehouse groups: {e}")
+            return {}
+
+    def _aggregate_rates_by_service(self, warehouse_rates: Dict[int, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Aggregate rates from multiple warehouses by service type
+        Returns: [{'service_type': str, 'service_name': str, 'rate': Money, 'warehouse_breakdown': {...}}]
+        """
+        try:
+            from decimal import Decimal
+
+            service_aggregates = {}
+
+            for warehouse_id, rates in warehouse_rates.items():
+                for rate in rates:
+                    service_type = rate['service_type']
+                    service_name = rate['service_name']
+                    rate_amount = rate['rate']
+
+                    if service_type not in service_aggregates:
+                        service_aggregates[service_type] = {
+                            'service_type': service_type,
+                            'service_name': service_name,
+                            'total_amount': Decimal('0'),
+                            'currency': rate_amount.currency,
+                            'warehouse_breakdown': {}
+                        }
+
+                    # Add this warehouse's rate to the total
+                    service_aggregates[service_type]['total_amount'] += rate_amount.amount
+                    service_aggregates[service_type]['warehouse_breakdown'][warehouse_id] = {
+                        'amount': rate_amount.amount,
+                        'currency': rate_amount.currency
+                    }
+
+            # Convert aggregated rates back to Money objects
+            aggregated_rates = []
+            for service_type, data in service_aggregates.items():
+                from prices import Money
+
+                aggregated_rates.append({
+                    'service_type': data['service_type'],
+                    'service_name': data['service_name'],
+                    'rate': Money(data['total_amount'], data['currency']),
+                    'warehouse_breakdown': data['warehouse_breakdown']
+                })
+
+            return aggregated_rates
+
+        except Exception as e:
+            logger.exception(f"Failed to aggregate rates by service: {e}")
+            return []
+
     def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
+            # Handle warehouse context (from multi-warehouse rate requests)
+            if isinstance(checkout_or_order, dict) and 'warehouse' in checkout_or_order:
+                warehouse = checkout_or_order['warehouse']
+                return self._format_warehouse_as_shipper(warehouse)
+
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
                 # This is a checkout - predict which warehouse will be allocated
@@ -1286,30 +1952,113 @@ class FedExShippingPlugin(BasePlugin):
             if selected_method_id is None:
                 return previous_value
 
-            # Create FedEx shipment and get tracking number
-            result = self.create_shipment(order, selected_method_id, label_format="PNG")
-            tracking_numbers = result.get("tracking_numbers", [])
+            # Check if this is a multi-warehouse order
+            snap = self._load_snapshot_from_order(order)
+            if snap and snap.get("multi_warehouse"):
+                # Handle multi-warehouse order
+                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, label_format="PNG")
 
-            if tracking_numbers:
-                # Create fulfillment with tracking number
-                self._create_order_fulfillment(order, tracking_numbers[0])
-              
+                if shipment_results:
+                    # Create fulfillments with warehouse-specific tracking numbers
+                    self._create_multi_warehouse_fulfillments(order, shipment_results)
+                else:
+                    logger.error(f"Failed to create multi-warehouse shipments for order {order.id}")
 
-            # Store shipment result in metadata for reference
-            if hasattr(order, "store_value_in_private_metadata"):
-                try:
-                    order.store_value_in_private_metadata(items=[
-                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
-                    ])
-                    order.save(update_fields=["private_metadata"])
-                except (TypeError, ValueError):
-                    # Skip if result is not JSON serializable
-                    pass
+                # Store all shipment results in metadata
+                if hasattr(order, "store_value_in_private_metadata"):
+                    try:
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.multi_warehouse_shipments", json.dumps(shipment_results, default=str))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
+
+            else:
+                # Handle single-warehouse order (original logic)
+                result = self.create_shipment(order, selected_method_id, label_format="PNG")
+                tracking_numbers = result.get("tracking_numbers", [])
+
+                if tracking_numbers:
+                    # Create fulfillment with tracking number
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"FedEx shipment created for order {order.id} but no tracking number received")
+
+                # Store single shipment result in metadata for reference
+                if hasattr(order, "store_value_in_private_metadata"):
+                    try:
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result, default=str))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
 
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
                              self.PLUGIN_NAME, order.id, e)
         return previous_value
+
+    def _create_multi_warehouse_fulfillments(self, order, shipment_results):
+        """Create separate fulfillments for each warehouse with their tracking numbers"""
+        try:
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+            from collections import defaultdict
+
+            # Group tracking numbers by warehouse
+            warehouse_tracking = {result["warehouse_id"]: result["tracking_numbers"] for result in shipment_results}
+
+            # Build fulfillment line info grouped by warehouse
+            fulfillment_lines_for_warehouses = defaultdict(list)
+
+            for order_line in order.lines.all():
+                allocations = order_line.allocations.all()
+                for allocation in allocations:
+                    if allocation.quantity_allocated > 0:
+                        warehouse_id = allocation.stock.warehouse.id
+                        fulfillment_lines_for_warehouses[warehouse_id].append({
+                            "order_line": order_line,
+                            "quantity": allocation.quantity_allocated
+                        })
+
+            if not fulfillment_lines_for_warehouses:
+                logger.error(f"No warehouse allocations found for multi-warehouse FedEx order {order.id}")
+                return
+
+            # Get required objects for fulfillment creation
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            if not site_settings:
+                logger.error(f"No site settings found for multi-warehouse FedEx order {order.id}")
+                return
+
+            # Create separate fulfillments for each warehouse with their tracking numbers
+            for warehouse_id, line_info in fulfillment_lines_for_warehouses.items():
+                tracking_numbers = warehouse_tracking.get(warehouse_id, [])
+                tracking_number = tracking_numbers[0] if tracking_numbers else None
+
+                if tracking_number:
+                    # Create fulfillment for this warehouse
+                    fulfillments = create_fulfillments(
+                        user=None,
+                        app=None,
+                        order=order,
+                        fulfillment_lines_for_warehouses={warehouse_id: line_info},
+                        manager=manager,
+                        site_settings=site_settings,
+                        notify_customer=True,
+                        auto=True,
+                        auto_approved=True,
+                        allow_stock_to_be_exceeded=False,
+                        tracking_number=tracking_number,
+                    )
+
+        except Exception as e:
+            logger.exception(f"Failed to create multi-warehouse fulfillments for FedEx order {order.id}: {e}")
 
     def _should_handle_order(self, order) -> bool:
         """Check if this order should be handled by FedEx plugin"""

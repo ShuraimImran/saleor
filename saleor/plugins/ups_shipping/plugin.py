@@ -5,6 +5,8 @@ import logging
 import uuid
 from decimal import Decimal
 from typing import Dict, List, Optional, Any, Tuple
+from collections import defaultdict
+from decimal import Decimal
 
 import graphene
 import requests
@@ -491,6 +493,7 @@ class UPSShippingPlugin(BasePlugin):
         dims_cm: Dict[str, Any],
         total_weight_kg: float,
         checkout,
+        warehouse=None,
     ) -> List[Dict[str, Any]]:
 
         token = self._ups_token()
@@ -512,7 +515,7 @@ class UPSShippingPlugin(BasePlugin):
         url = f"{base}/api/rating/v2403/shop"  # UPS Rating API; RequestOption 'Shop' returns all services :contentReference[oaicite:3]{index=3}
 
         # Try to get shipper from warehouse - required for UPS rating
-        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout)
+        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout, warehouse)
         if shipper_from_warehouse:
             logger.debug("Using warehouse information for UPS rate request")
             shipper = shipper_from_warehouse
@@ -712,34 +715,83 @@ class UPSShippingPlugin(BasePlugin):
         if not address:
             return previous_value or []
 
-        packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
-        rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
+        # Try multi-warehouse allocation first
+        warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
 
-        ups_methods: List[ShippingMethodData] = []
-        for r in rates:
-            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{r['service_code']}")
-            ups_methods.append(
-                ShippingMethodData(
-                    id=external_id,
-                    name=r["service_name"],
-                    price=r["rate"],
+        if len(warehouse_allocations) > 1:
+            # Multi-warehouse scenario
+            logger.debug(f"Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
+
+            warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
+            rates_by_warehouse = self._get_rates_for_warehouse_groups(checkout, warehouse_groups)
+            aggregated_rates = self._aggregate_rates_by_service(rates_by_warehouse)
+
+            ups_methods: List[ShippingMethodData] = []
+            for r in aggregated_rates:
+                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{r['service_code']}")
+                ups_methods.append(
+                    ShippingMethodData(
+                        id=external_id,
+                        name=r["service_name"],
+                        price=r["rate"],
+                    )
                 )
-            )
 
-        # cache a short-lived snapshot for later shipping (optional but useful)
-        try:
-            cache_key = self._get_cache_key(checkout)
-            if cache_key:
-                snapshot = {
-                    "packaging_type": packaging_code,
-                    "dims_cm": dims_cm,
-                    "total_weight_kg": float(total_weight_kg),
-                }
-                cache.set(cache_key, snapshot, timeout=15 * 60)
-        except Exception as e:
-            logger.warning(f"UPS snapshot capture failed: {e}")
+            # Cache multi-warehouse snapshot
+            try:
+                cache_key = self._get_cache_key(checkout)
+                if cache_key:
+                    snapshot = {
+                        "type": "multi_warehouse",
+                        "warehouse_groups": warehouse_groups,
+                        "rates_by_warehouse": rates_by_warehouse,
+                        "aggregated_rates": {
+                            r['service_code']: {
+                                'service_name': r['service_name'],
+                                'total_cost': float(r['rate'].amount),
+                                'currency': r['rate'].currency,
+                                'warehouse_breakdown': r['warehouse_breakdown']
+                            } for r in aggregated_rates
+                        }
+                    }
+                    cache.set(cache_key, snapshot, timeout=15 * 60)
+            except Exception as e:
+                logger.warning(f"UPS multi-warehouse snapshot capture failed: {e}")
 
-        return (previous_value or []) + ups_methods
+            return (previous_value or []) + ups_methods
+
+        else:
+            # Single warehouse or fallback scenario
+            logger.debug("Single warehouse or fallback scenario for UPS rates")
+            packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
+            rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
+
+            ups_methods: List[ShippingMethodData] = []
+            for r in rates:
+                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{r['service_code']}")
+                ups_methods.append(
+                    ShippingMethodData(
+                        id=external_id,
+                        name=r["service_name"],
+                        price=r["rate"],
+                    )
+                )
+
+            # Cache single warehouse snapshot
+            try:
+                cache_key = self._get_cache_key(checkout)
+                if cache_key:
+                    snapshot = {
+                        "type": "single_warehouse",
+                        "packaging_type": packaging_code,
+                        "dims_cm": dims_cm,
+                        "total_weight_kg": float(total_weight_kg),
+                    }
+                    cache.set(cache_key, snapshot, timeout=15 * 60)
+            except Exception as e:
+                logger.warning(f"UPS single warehouse snapshot capture failed: {e}")
+
+            return (previous_value or []) + ups_methods
 
     # ----------------- Shipment creation -----------------
     def _is_sandbox(self) -> bool:
@@ -811,6 +863,7 @@ class UPSShippingPlugin(BasePlugin):
         dims_cm: Optional[Dict[str, Any]],
         total_weight_kg: float,
         label_format: str = "PNG",
+        warehouse=None,
     ) -> Dict[str, Any]:
         token = self._ups_token()
         if not token:
@@ -820,7 +873,7 @@ class UPSShippingPlugin(BasePlugin):
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
         url = f"{base}/api/shipments/v2403/ship"
 
-        shipper = self._shipper_conf(order)
+        shipper = self._get_shipper_from_warehouse(order, warehouse) or self._shipper_conf(order)
         recipient = self._recipient_from_order(order)
 
         def kg_to_lb(kg: float) -> str:
@@ -1053,7 +1106,7 @@ class UPSShippingPlugin(BasePlugin):
     def order_fully_paid(self, order, previous_value, **kwargs):
         """
         Buy the label once the order is fully paid. Only act if this plugin owns
-        the selected shipping method.
+        the selected shipping method. Supports both single and multi-warehouse orders.
         """
         logger.debug("%s: order_fully_paid called for order %s", self.PLUGIN_NAME, order.id)
         try:
@@ -1073,22 +1126,74 @@ class UPSShippingPlugin(BasePlugin):
                 logger.warning(f"UPS plugin: No method ID found for order {order.id}")
                 return previous_value
 
-            logger.info(f"UPS plugin: Creating shipment for order {order.id} with method {selected_method_id}")
-            result = self.create_shipment(order, selected_method_id, label_format="PNG")
+            # Get cached snapshot to determine if multi-warehouse
+            cache_key = self._get_cache_key(order)
+            snapshot = None
+            if cache_key:
+                snapshot = cache.get(cache_key)
 
-            if hasattr(order, "store_value_in_private_metadata"):
-                order.store_value_in_private_metadata(items=[
-                    (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
-                ])
-                order.save(update_fields=["private_metadata"])
+            if not snapshot:
+                logger.warning(f"UPS plugin: No snapshot found for order {order.id}, falling back to single shipment")
+                # Fall back to single shipment creation
+                result = self.create_shipment(order, selected_method_id, label_format="PNG")
 
-            tracking_numbers = result.get("tracking_numbers", [])
+                if hasattr(order, "store_value_in_private_metadata"):
+                    order.store_value_in_private_metadata(items=[
+                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
+                    ])
+                    order.save(update_fields=["private_metadata"])
 
-            if tracking_numbers:
-                # Create fulfillment with tracking number
-                self._create_order_fulfillment(order, tracking_numbers[0])
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"UPS shipment created for order {order.id} but no tracking number received")
+
+                return previous_value
+
+            snapshot_type = snapshot.get('type', 'single_warehouse')
+
+            if snapshot_type == 'multi_warehouse':
+                logger.info(f"UPS plugin: Creating multi-warehouse shipments for order {order.id}")
+
+                # Create multiple shipments for different warehouses
+                warehouse_groups = snapshot.get('warehouse_groups', {})
+                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, snapshot)
+
+                # Store all shipment results
+                if hasattr(order, "store_value_in_private_metadata") and shipment_results:
+                    all_results = {
+                        'type': 'multi_warehouse',
+                        'shipments': shipment_results,
+                        'total_shipments': len(shipment_results)
+                    }
+                    order.store_value_in_private_metadata(items=[
+                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(all_results))
+                    ])
+                    order.save(update_fields=["private_metadata"])
+
+                # Create fulfillments for each warehouse
+                if shipment_results:
+                    self._create_multi_warehouse_fulfillments(order, shipment_results, warehouse_groups)
+                else:
+                    logger.error(f"UPS multi-warehouse shipments failed for order {order.id}")
+
             else:
-                logger.error(f"UPS shipment created for order {order.id} but no tracking number received")
+                # Single warehouse scenario
+                logger.info(f"UPS plugin: Creating single shipment for order {order.id} with method {selected_method_id}")
+                result = self.create_shipment(order, selected_method_id, label_format="PNG", snapshot_override=snapshot)
+
+                if hasattr(order, "store_value_in_private_metadata"):
+                    order.store_value_in_private_metadata(items=[
+                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
+                    ])
+                    order.save(update_fields=["private_metadata"])
+
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"UPS shipment created for order {order.id} but no tracking number received")
 
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
@@ -1295,9 +1400,13 @@ class UPSShippingPlugin(BasePlugin):
 
         return None
 
-    def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
+    def _get_shipper_from_warehouse(self, checkout_or_order, warehouse=None) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
+            # If warehouse is explicitly provided, use it
+            if warehouse:
+                return self._format_warehouse_as_shipper(warehouse)
+
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
                 # This is a checkout - predict which warehouse will be allocated
@@ -1359,3 +1468,420 @@ class UPSShippingPlugin(BasePlugin):
 
         logger.debug(f"Formatted warehouse '{warehouse.name}' as UPS shipper: {shipper_info}")
         return shipper_info
+
+    def _predict_multi_warehouse_allocation(self, checkout):
+        """Predict multi-warehouse allocation using Saleor's exact allocation strategy"""
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'line': line,
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return {}
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country (exact same as Saleor)
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id', 'warehouse__name')
+            )
+
+            if not stocks:
+                return {}
+
+            # Get existing allocations (same as Saleor's allocation logic)
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    # Sort by available quantity (total - allocated)
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    # Sort by warehouse order within channel
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)  # Put unknown warehouses at end
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+            # Group stocks by variant (same as Saleor)
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Simulate allocation process for each checkout line
+            warehouse_allocations = defaultdict(list)
+            for line_data in checkout_line_data:
+                line = line_data['line']
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                # Allocate across warehouses using Saleor's exact logic
+                remaining_quantity = quantity_needed
+                for stock_data in variant_stocks:
+                    if remaining_quantity <= 0:
+                        break
+
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    if quantity_available > 0:
+                        # Allocate what we can from this stock
+                        quantity_to_allocate = min(remaining_quantity, quantity_available)
+
+                        warehouse_id = stock_data['warehouse_id']
+                        warehouse_name = stock_data['warehouse__name']
+
+                        warehouse_allocations[warehouse_id].append({
+                            'line': line,
+                            'variant': variant,
+                            'quantity': quantity_to_allocate,
+                            'warehouse_name': warehouse_name
+                        })
+
+                        # Update allocated quantity for future iterations
+                        quantity_allocation_for_stocks[stock_data['pk']] += quantity_to_allocate
+                        remaining_quantity -= quantity_to_allocate
+
+            return dict(warehouse_allocations)
+
+        except Exception as e:
+            logger.exception(f"Failed to predict multi-warehouse allocation: {e}")
+            return {}
+
+    def _group_items_by_warehouse(self, warehouse_allocations):
+        """Group items by warehouse and calculate packaging for each group"""
+        warehouse_groups = {}
+
+        for warehouse_id, allocations in warehouse_allocations.items():
+            # Build items list for this warehouse
+            warehouse_items = []
+            dims_map = {}
+
+            for allocation in allocations:
+                line = allocation['line']
+                quantity = allocation['quantity']
+                variant = allocation['variant']
+
+                # Get variant dimensions (reuse existing method logic)
+                if variant.id not in dims_map:
+                    dims = {"length": 0.0, "width": 0.0, "height": 0.0}
+                    for attr in variant.attributes.all():
+                        slug = attr.assignment.attribute.slug
+                        if slug in {"length_in", "width_in", "height_in"}:
+                            val = attr.values.first()
+                            try:
+                                in_val = float(val.name)
+                                if slug == "length_in":
+                                    dims["length"] = self._in_to_cm(in_val)
+                                elif slug == "width_in":
+                                    dims["width"] = self._in_to_cm(in_val)
+                                elif slug == "height_in":
+                                    dims["height"] = self._in_to_cm(in_val)
+                            except Exception:
+                                pass
+                    dims_map[variant.id] = dims
+
+                # Get weight
+                w = 0.1  # default kg
+                if variant.weight:
+                    wt = variant.weight
+                    if hasattr(wt, "value"):
+                        w = float(wt.value)
+                        if hasattr(wt, "unit") and "g" in str(wt.unit).lower():
+                            w = w / 1000.0
+                    else:
+                        w = float(wt)
+
+                dims_cm = dims_map[variant.id]
+                L = dims_cm["length"] or 15.0
+                W = dims_cm["width"] or 15.0
+                H = dims_cm["height"] or 2.5
+
+                # Normalize orientation: L >= W >= H
+                dims_sorted = sorted([L, W, H], reverse=True)
+                L, W, H = dims_sorted
+
+                # Add items for this allocation
+                for _ in range(int(quantity)):
+                    warehouse_items.append({
+                        "length_cm": L,
+                        "width_cm": W,
+                        "height_cm": H,
+                        "weight_kg": float(w),
+                        "variant_id": variant.id,
+                    })
+
+            # Sort by volume desc
+            warehouse_items.sort(key=lambda x: x["length_cm"] * x["width_cm"] * x["height_cm"], reverse=True)
+
+            # Calculate packaging for this warehouse
+            total_weight_kg = sum(i["weight_kg"] for i in warehouse_items) or 0.1
+            ups_fit = self._try_pack_into_ups_boxes(warehouse_items)
+
+            if ups_fit:
+                code, dims_cm = ups_fit
+                packaging_info = {
+                    "packaging_type": code,
+                    "dims_cm": {
+                        "length": int(self._round_up(dims_cm["length_cm"])),
+                        "width": int(self._round_up(dims_cm["width_cm"])),
+                        "height": int(self._round_up(dims_cm["height_cm"])),
+                        "units": "CM",
+                    },
+                    "total_weight_kg": total_weight_kg
+                }
+            else:
+                dims = self._fallback_your_packaging(warehouse_items)
+                packaging_info = {
+                    "packaging_type": "YOUR_PACKAGING",
+                    "dims_cm": dims,
+                    "total_weight_kg": total_weight_kg
+                }
+
+            warehouse_groups[warehouse_id] = {
+                'allocations': allocations,
+                'items': warehouse_items,
+                'packaging': packaging_info,
+                'warehouse_name': allocations[0]['warehouse_name'] if allocations else f'Warehouse {warehouse_id}'
+            }
+
+        return warehouse_groups
+
+    def _get_rates_for_warehouse_groups(self, checkout, warehouse_groups):
+        """Get UPS rates for each warehouse group"""
+        rates_by_warehouse = {}
+
+        for warehouse_id, group_info in warehouse_groups.items():
+            try:
+                # Get warehouse object for shipper info
+                from saleor.warehouse.models import Warehouse
+                warehouse = Warehouse.objects.get(id=warehouse_id)
+
+                packaging = group_info['packaging']
+                rates = self._ups_rate_request(
+                    checkout.shipping_address,
+                    packaging["packaging_type"],
+                    packaging["dims_cm"],
+                    packaging["total_weight_kg"],
+                    checkout,
+                    warehouse=warehouse
+                )
+
+                rates_by_warehouse[warehouse_id] = {
+                    'rates': rates,
+                    'warehouse_name': group_info['warehouse_name'],
+                    'packaging': packaging
+                }
+
+            except Exception as e:
+                logger.error(f"Failed to get UPS rates for warehouse {warehouse_id}: {e}")
+                rates_by_warehouse[warehouse_id] = {
+                    'rates': [],
+                    'warehouse_name': group_info['warehouse_name'],
+                    'packaging': packaging
+                }
+
+        return rates_by_warehouse
+
+    def _aggregate_rates_by_service(self, rates_by_warehouse):
+        """Aggregate rates across warehouses by service type"""
+        service_aggregates = defaultdict(lambda: {
+            'total_cost': Decimal('0'),
+            'currency': 'USD',
+            'warehouses': [],
+            'service_name': ''
+        })
+
+        # Sum rates by service code across all warehouses
+        for warehouse_id, warehouse_data in rates_by_warehouse.items():
+            warehouse_name = warehouse_data['warehouse_name']
+
+            for rate in warehouse_data['rates']:
+                service_code = rate['service_code']
+                service_name = rate['service_name']
+                rate_amount = rate['rate']
+
+                service_aggregates[service_code]['total_cost'] += rate_amount.amount
+                service_aggregates[service_code]['currency'] = rate_amount.currency
+                service_aggregates[service_code]['service_name'] = service_name
+                service_aggregates[service_code]['warehouses'].append({
+                    'warehouse_id': warehouse_id,
+                    'warehouse_name': warehouse_name,
+                    'cost': rate_amount.amount,
+                    'packaging': warehouse_data['packaging']
+                })
+
+        # Convert to list format
+        aggregated_rates = []
+        for service_code, data in service_aggregates.items():
+            aggregated_rates.append({
+                'service_code': service_code,
+                'service_name': data['service_name'],
+                'rate': Money(data['total_cost'], data['currency']),
+                'warehouse_breakdown': data['warehouses']
+            })
+
+        return aggregated_rates
+
+    def _create_shipments_for_warehouses(self, order, selected_method_id: str, snapshot):
+        """Create multiple UPS shipments for multi-warehouse orders"""
+        service_code = self._parse_service_from_method_id(selected_method_id)
+
+        # Get the aggregated rate breakdown for this service
+        aggregated_rates = snapshot.get('aggregated_rates', {})
+        service_info = aggregated_rates.get(service_code)
+
+        if not service_info:
+            raise RuntimeError(f"No rate information found for UPS service {service_code}")
+
+        warehouse_breakdown = service_info.get('warehouse_breakdown', [])
+        shipment_results = []
+
+        for warehouse_info in warehouse_breakdown:
+            try:
+                warehouse_id = warehouse_info['warehouse_id']
+                packaging_info = warehouse_info['packaging']
+
+                # Get warehouse object for shipper information
+                from saleor.warehouse.models import Warehouse
+                warehouse = Warehouse.objects.get(id=warehouse_id)
+
+                # Create individual shipment for this warehouse
+                result = self._ups_ship(
+                    order=order,
+                    service_code=service_code,
+                    dims_cm=packaging_info['dims_cm'],
+                    total_weight_kg=packaging_info['total_weight_kg'],
+                    label_format="PNG",
+                    warehouse=warehouse
+                )
+
+                result['warehouse_id'] = warehouse_id
+                result['warehouse_name'] = warehouse_info['warehouse_name']
+                shipment_results.append(result)
+
+            except Exception as e:
+                logger.error(f"Failed to create UPS shipment for warehouse {warehouse_id}: {e}")
+                continue
+
+        return shipment_results
+
+    def _create_multi_warehouse_fulfillments(self, order, shipment_results, warehouse_groups):
+        """Create separate fulfillments for each warehouse with tracking numbers"""
+        try:
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+            from collections import defaultdict
+            from uuid import UUID
+
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            if not site_settings:
+                logger.error(f"No site settings found for UPS multi-warehouse order {order.id} fulfillment")
+                return
+
+            # Create fulfillment for each warehouse that has a successful shipment
+            for shipment_result in shipment_results:
+                warehouse_id = shipment_result.get('warehouse_id')
+                tracking_numbers = shipment_result.get('tracking_numbers', [])
+
+                if not tracking_numbers:
+                    logger.warning(f"No tracking number for warehouse {warehouse_id} in UPS order {order.id}")
+                    continue
+
+                tracking_number = tracking_numbers[0]  # Use first tracking number
+
+                # Get warehouse group info for this warehouse
+                warehouse_group = warehouse_groups.get(warehouse_id)
+                if not warehouse_group:
+                    logger.error(f"No warehouse group found for warehouse {warehouse_id}")
+                    continue
+
+                # Build fulfillment lines for this warehouse only
+                fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+                for allocation in warehouse_group['allocations']:
+                    line = allocation['line']
+                    quantity = allocation['quantity']
+
+                    # Find the corresponding order line
+                    order_line = None
+                    for ol in order.lines.all():
+                        if ol.variant_id == line.variant_id:
+                            order_line = ol
+                            break
+
+                    if order_line:
+                        fulfillment_lines_for_warehouses[UUID(str(warehouse_id))].append({
+                            "order_line": order_line,
+                            "quantity": quantity
+                        })
+
+                if fulfillment_lines_for_warehouses:
+                    # Create fulfillment for this warehouse
+                    fulfillments = create_fulfillments(
+                        user=None,
+                        app=None,
+                        order=order,
+                        fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
+                        manager=manager,
+                        site_settings=site_settings,
+                        notify_customer=True,
+                        auto=True,
+                        auto_approved=True,
+                        allow_stock_to_be_exceeded=False,
+                        tracking_number=tracking_number,
+                    )
+                    logger.info(f"Created UPS fulfillment for warehouse {warehouse_id} with tracking {tracking_number}")
+
+        except Exception as e:
+            logger.exception(f"Failed to create UPS multi-warehouse fulfillments for order {order.id}: {e}")

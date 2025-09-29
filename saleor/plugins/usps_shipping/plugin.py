@@ -11,6 +11,7 @@ import graphene
 import logging
 from typing import List, Dict, Any, Optional
 import json
+from collections import defaultdict
 
 logger = logging.getLogger(__name__)
 
@@ -433,7 +434,7 @@ class USPSShippingPlugin(BasePlugin):
         """Check if shipping is domestic (US to US)"""
         return address.country.code == 'US'
 
-    def _get_usps_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None):
+    def _get_usps_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None, warehouse=None):
         """Get USPS shipping rates using batch API call"""
 
         token = self._get_usps_access_token()
@@ -771,9 +772,13 @@ class USPSShippingPlugin(BasePlugin):
 
         return None
 
-    def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
+    def _get_shipper_from_warehouse(self, checkout_or_order, warehouse=None) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
+            # If warehouse is explicitly provided, use it
+            if warehouse:
+                return self._format_warehouse_as_shipper(warehouse)
+
             # Handle checkout object
             if hasattr(checkout_or_order, 'lines') and hasattr(checkout_or_order, 'token'):
                 # This is a checkout - predict which warehouse will be allocated
@@ -838,6 +843,446 @@ class USPSShippingPlugin(BasePlugin):
 
         return shipper_info
 
+    def _predict_multi_warehouse_allocation(self, checkout):
+        """Predict multi-warehouse allocation using Saleor's exact allocation strategy"""
+        try:
+            from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
+            from saleor.channel import AllocationStrategy
+            from collections import defaultdict
+            from django.db.models import Sum
+
+            # Get the channel allocation strategy
+            channel = checkout.channel
+            allocation_strategy = channel.allocation_strategy
+            country_code = checkout.shipping_address.country.code if checkout.shipping_address else "US"
+
+            # Get all variants from checkout lines with quantities
+            checkout_line_data = []
+            for line in checkout.lines.all():
+                if line.variant:
+                    checkout_line_data.append({
+                        'line': line,
+                        'variant': line.variant,
+                        'quantity': line.quantity
+                    })
+
+            if not checkout_line_data:
+                return {}
+
+            variants = [data['variant'] for data in checkout_line_data]
+
+            # Get stocks for these variants filtered by channel and country (exact same as Saleor)
+            stocks = list(
+                Stock.objects.for_channel_and_country(channel.slug, country_code)
+                .filter(product_variant__in=variants)
+                .select_related('warehouse')
+                .values('id', 'product_variant', 'pk', 'quantity', 'warehouse_id', 'warehouse__name')
+            )
+
+            if not stocks:
+                return {}
+
+            # Get existing allocations (same as Saleor's allocation logic)
+            stocks_ids = [stock['pk'] for stock in stocks]
+            quantity_allocation_list = list(
+                Allocation.objects.filter(
+                    stock_id__in=stocks_ids,
+                    quantity_allocated__gt=0,
+                )
+                .values("stock")
+                .annotate(quantity_allocated_sum=Sum("quantity_allocated"))
+            )
+            quantity_allocation_for_stocks = defaultdict(int)
+            for allocation_data in quantity_allocation_list:
+                quantity_allocation_for_stocks[allocation_data["stock"]] += allocation_data["quantity_allocated_sum"]
+
+            # Get warehouse ordering for the channel
+            channel_warehouse_ids = list(
+                ChannelWarehouse.objects.filter(channel_id=channel.id)
+                .values_list('warehouse_id', flat=True)
+            )
+
+            # Apply Saleor's exact warehouse sorting logic
+            def sort_by_allocation_strategy(stock_data):
+                if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                    # Sort by available quantity (total - allocated)
+                    available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    return available
+                elif allocation_strategy == AllocationStrategy.PRIORITIZE_SORTING_ORDER:
+                    # Sort by warehouse order within channel
+                    warehouse_id = stock_data['warehouse_id']
+                    try:
+                        return channel_warehouse_ids.index(warehouse_id)
+                    except ValueError:
+                        return len(channel_warehouse_ids)  # Put unknown warehouses at end
+                return 0
+
+            if allocation_strategy == AllocationStrategy.PRIORITIZE_HIGH_STOCK:
+                stocks.sort(key=sort_by_allocation_strategy, reverse=True)
+            else:
+                stocks.sort(key=sort_by_allocation_strategy)
+
+            # Group stocks by variant (same as Saleor)
+            variant_to_stocks = defaultdict(list)
+            for stock_data in stocks:
+                variant_id = stock_data['product_variant']
+                variant_to_stocks[variant_id].append(stock_data)
+
+            # Simulate allocation process for each checkout line
+            warehouse_allocations = defaultdict(list)
+            for line_data in checkout_line_data:
+                line = line_data['line']
+                variant = line_data['variant']
+                quantity_needed = line_data['quantity']
+
+                # Get sorted stocks for this variant
+                variant_stocks = variant_to_stocks[variant.pk]
+
+                # Allocate across warehouses using Saleor's exact logic
+                remaining_quantity = quantity_needed
+                for stock_data in variant_stocks:
+                    if remaining_quantity <= 0:
+                        break
+
+                    quantity_available = stock_data['quantity'] - quantity_allocation_for_stocks.get(stock_data['pk'], 0)
+                    if quantity_available > 0:
+                        # Allocate what we can from this stock
+                        quantity_to_allocate = min(remaining_quantity, quantity_available)
+
+                        warehouse_id = stock_data['warehouse_id']
+                        warehouse_name = stock_data['warehouse__name']
+
+                        warehouse_allocations[warehouse_id].append({
+                            'line': line,
+                            'variant': variant,
+                            'quantity': quantity_to_allocate,
+                            'warehouse_name': warehouse_name
+                        })
+
+                        # Update allocated quantity for future iterations
+                        quantity_allocation_for_stocks[stock_data['pk']] += quantity_to_allocate
+                        remaining_quantity -= quantity_to_allocate
+
+            return dict(warehouse_allocations)
+
+        except Exception as e:
+            logger.exception(f"Failed to predict multi-warehouse allocation: {e}")
+            return {}
+
+    def _group_items_by_warehouse(self, warehouse_allocations):
+        """Group items by warehouse and calculate packaging for each group"""
+        warehouse_groups = {}
+
+        for warehouse_id, allocations in warehouse_allocations.items():
+            # Build checkout-like object for this warehouse's items
+            warehouse_lines = []
+            total_weight = 0
+
+            for allocation in allocations:
+                line = allocation['line']
+                quantity = allocation['quantity']
+                variant = allocation['variant']
+
+                # Create a mock line object for packaging calculation
+                class MockLine:
+                    def __init__(self, variant, quantity):
+                        self.variant = variant
+                        self.quantity = quantity
+
+                warehouse_lines.append(MockLine(variant, quantity))
+
+                # Calculate weight for this allocation
+                if variant.weight:
+                    variant_weight = variant.weight
+                    if hasattr(variant_weight, 'value'):
+                        weight_value = float(variant_weight.value)
+                        if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
+                            weight_value = weight_value / 1000
+                    else:
+                        weight_value = float(variant_weight)
+                    total_weight += quantity * weight_value
+                else:
+                    total_weight += quantity * 0.1  # Default weight
+
+            # Calculate packaging for this warehouse using existing smart packaging logic
+            class MockCheckout:
+                def __init__(self, lines):
+                    self.lines = MockLineManager(lines)
+
+            class MockLineManager:
+                def __init__(self, lines):
+                    self._lines = lines
+
+                def all(self):
+                    return self._lines
+
+            mock_checkout = MockCheckout(warehouse_lines)
+            packaging_type, package_dimensions = self._package_items_smart(mock_checkout)
+
+            warehouse_groups[warehouse_id] = {
+                'allocations': allocations,
+                'total_weight_kg': max(total_weight, 0.1),
+                'packaging_type': packaging_type,
+                'package_dimensions': package_dimensions,
+                'warehouse_name': allocations[0]['warehouse_name'] if allocations else f'Warehouse {warehouse_id}'
+            }
+
+        return warehouse_groups
+
+    def _get_rates_for_warehouse_groups(self, checkout, warehouse_groups):
+        """Get USPS rates for each warehouse group"""
+        rates_by_warehouse = {}
+
+        for warehouse_id, group_info in warehouse_groups.items():
+            try:
+                # Get warehouse object for shipper info
+                from saleor.warehouse.models import Warehouse
+                warehouse = Warehouse.objects.get(id=warehouse_id)
+
+                # Create mock checkout with warehouse-specific shipper for rate calculation
+                class MockCheckoutForRates:
+                    def __init__(self, original_checkout, warehouse):
+                        self.shipping_address = original_checkout.shipping_address
+                        self.warehouse = warehouse
+
+                mock_checkout = MockCheckoutForRates(checkout, warehouse)
+
+                rates = self._get_usps_rates(
+                    checkout.shipping_address,
+                    group_info['total_weight_kg'],
+                    group_info['packaging_type'],
+                    group_info['package_dimensions'],
+                    checkout=mock_checkout
+                )
+
+                rates_by_warehouse[warehouse_id] = {
+                    'rates': rates,
+                    'warehouse_name': group_info['warehouse_name'],
+                    'packaging_type': group_info['packaging_type'],
+                    'package_dimensions': group_info['package_dimensions'],
+                    'total_weight_kg': group_info['total_weight_kg']
+                }
+
+            except Exception as e:
+                logger.error(f"Failed to get USPS rates for warehouse {warehouse_id}: {e}")
+                rates_by_warehouse[warehouse_id] = {
+                    'rates': [],
+                    'warehouse_name': group_info['warehouse_name'],
+                    'packaging_type': group_info['packaging_type'],
+                    'package_dimensions': group_info['package_dimensions'],
+                    'total_weight_kg': group_info['total_weight_kg']
+                }
+
+        return rates_by_warehouse
+
+    def _aggregate_rates_by_service(self, rates_by_warehouse):
+        """Aggregate rates across warehouses by service type"""
+        service_aggregates = defaultdict(lambda: {
+            'total_cost': Decimal('0'),
+            'currency': 'USD',
+            'warehouses': [],
+            'service_name': '',
+            'original_service_type': ''
+        })
+
+        # Sum rates by service type across all warehouses
+        for warehouse_id, warehouse_data in rates_by_warehouse.items():
+            warehouse_name = warehouse_data['warehouse_name']
+
+            for rate in warehouse_data['rates']:
+                service_type = rate['service_type']
+                service_name = rate['service_name']
+                original_service_type = rate.get('original_service_type', service_type)
+                rate_amount = rate['rate']
+
+                service_aggregates[service_type]['total_cost'] += rate_amount.amount
+                service_aggregates[service_type]['currency'] = rate_amount.currency
+                service_aggregates[service_type]['service_name'] = service_name
+                service_aggregates[service_type]['original_service_type'] = original_service_type
+                service_aggregates[service_type]['warehouses'].append({
+                    'warehouse_id': warehouse_id,
+                    'warehouse_name': warehouse_name,
+                    'cost': rate_amount.amount,
+                    'packaging_type': warehouse_data['packaging_type'],
+                    'package_dimensions': warehouse_data['package_dimensions'],
+                    'total_weight_kg': warehouse_data['total_weight_kg']
+                })
+
+        # Convert to list format
+        aggregated_rates = []
+        for service_type, data in service_aggregates.items():
+            aggregated_rates.append({
+                'service_type': service_type,
+                'service_name': data['service_name'],
+                'original_service_type': data['original_service_type'],
+                'rate': Money(data['total_cost'], data['currency']),
+                'warehouse_breakdown': data['warehouses']
+            })
+
+        return aggregated_rates
+
+    def _create_shipments_for_warehouses(self, order, selected_service_type: str, snapshot):
+        """Create multiple USPS shipments for multi-warehouse orders"""
+        # Get the aggregated rate breakdown for this service
+        aggregated_rates = snapshot.get('aggregated_rates', {})
+        service_info = aggregated_rates.get(selected_service_type)
+
+        if not service_info:
+            raise RuntimeError(f"No rate information found for USPS service {selected_service_type}")
+
+        warehouse_breakdown = service_info.get('warehouse_breakdown', [])
+        shipment_results = []
+
+        for warehouse_info in warehouse_breakdown:
+            try:
+                warehouse_id = warehouse_info['warehouse_id']
+                warehouse_name = warehouse_info['warehouse_name']
+                packaging_type = warehouse_info['packaging_type']
+                package_dimensions = warehouse_info['package_dimensions']
+                total_weight_kg = warehouse_info['total_weight_kg']
+
+                # Get warehouse object for shipper information
+                from saleor.warehouse.models import Warehouse
+                warehouse = Warehouse.objects.get(id=warehouse_id)
+
+                # Convert weight to lbs and dimensions to inches with minimums
+                weight_lbs = self._convert_kg_to_lbs(total_weight_kg)
+                if package_dimensions["units"] == "CM":
+                    package_dims_in = {
+                        "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
+                        "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
+                        "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
+                        "units": "IN"
+                    }
+                else:
+                    package_dims_in = {
+                        "length": max(6, int(package_dimensions["length"])),
+                        "width": max(4, int(package_dimensions["width"])),
+                        "height": max(1, int(package_dimensions["height"])),
+                        "units": "IN"
+                    }
+
+                # Create individual shipment for this warehouse
+                result = self._create_usps_shipment_with_warehouse(
+                    order=order,
+                    weight_lbs=weight_lbs,
+                    package_dims=package_dims_in,
+                    warehouse=warehouse,
+                    original_service_type=service_info.get('original_service_type', selected_service_type)
+                )
+
+                result['warehouse_id'] = warehouse_id
+                result['warehouse_name'] = warehouse_name
+                shipment_results.append(result)
+
+            except Exception as e:
+                logger.error(f"Failed to create USPS shipment for warehouse {warehouse_id}: {e}")
+                continue
+
+        return shipment_results
+
+    def _create_multi_warehouse_fulfillments(self, order, shipment_results, warehouse_groups):
+        """Create separate fulfillments for each warehouse with tracking numbers"""
+        try:
+            from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
+            from saleor.plugins.manager import get_plugins_manager
+            from saleor.site.models import SiteSettings
+            from collections import defaultdict
+            from uuid import UUID
+
+            manager = get_plugins_manager(allow_replica=False)
+            site_settings = SiteSettings.objects.first()
+
+            if not site_settings:
+                logger.error(f"No site settings found for USPS multi-warehouse order {order.id} fulfillment")
+                return
+
+            # Create fulfillment for each warehouse that has a successful shipment
+            for shipment_result in shipment_results:
+                warehouse_id = shipment_result.get('warehouse_id')
+                tracking_numbers = shipment_result.get('tracking_numbers', [])
+
+                if not tracking_numbers:
+                    logger.warning(f"No tracking number for warehouse {warehouse_id} in USPS order {order.id}")
+                    continue
+
+                tracking_number = tracking_numbers[0]  # Use first tracking number
+
+                # Get warehouse group info for this warehouse
+                warehouse_group = warehouse_groups.get(warehouse_id)
+                if not warehouse_group:
+                    logger.error(f"No warehouse group found for warehouse {warehouse_id}")
+                    continue
+
+                # Build fulfillment lines for this warehouse only
+                fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+                for allocation in warehouse_group['allocations']:
+                    line = allocation['line']
+                    quantity = allocation['quantity']
+
+                    # Find the corresponding order line
+                    order_line = None
+                    for ol in order.lines.all():
+                        if ol.variant_id == line.variant_id:
+                            order_line = ol
+                            break
+
+                    if order_line:
+                        fulfillment_lines_for_warehouses[UUID(str(warehouse_id))].append({
+                            "order_line": order_line,
+                            "quantity": quantity
+                        })
+
+                if fulfillment_lines_for_warehouses:
+                    # Create fulfillment for this warehouse
+                    fulfillments = create_fulfillments(
+                        user=None,
+                        app=None,
+                        order=order,
+                        fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
+                        manager=manager,
+                        site_settings=site_settings,
+                        notify_customer=True,
+                        auto=True,
+                        auto_approved=True,
+                        allow_stock_to_be_exceeded=False,
+                        tracking_number=tracking_number,
+                    )
+                    logger.info(f"Created USPS fulfillment for warehouse {warehouse_id} with tracking {tracking_number}")
+
+        except Exception as e:
+            logger.exception(f"Failed to create USPS multi-warehouse fulfillments for order {order.id}: {e}")
+
+    def _create_usps_shipment_with_warehouse(
+        self,
+        order,
+        weight_lbs: float,
+        package_dims: Dict[str, Any],
+        warehouse,
+        label_format: str = "PDF",
+        original_service_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create USPS shipment with explicit warehouse information"""
+        try:
+            # Get shipper info from the specific warehouse
+            shipper = self._get_shipper_from_warehouse(order, warehouse)
+            if not shipper:
+                raise RuntimeError(f"Cannot get shipper information from warehouse {warehouse.id}")
+
+            # Use existing shipment creation logic but with warehouse-specific shipper
+            return self._create_usps_shipment_internal(
+                order=order,
+                weight_lbs=weight_lbs,
+                package_dims=package_dims,
+                warehouse_shipper=shipper,
+                label_format=label_format,
+                original_service_type=original_service_type
+            )
+        except Exception as e:
+            logger.error(f"Failed to create USPS shipment with warehouse {warehouse.id}: {e}")
+            raise
+
     def _create_usps_shipment(
         self,
         order,
@@ -846,7 +1291,32 @@ class USPSShippingPlugin(BasePlugin):
         label_format: str = "PDF",
         original_service_type: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create USPS shipment and generate label"""
+        """Create USPS shipment and generate label - single warehouse version"""
+        # Get shipper from warehouse (required)
+        shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+        if not shipper_from_warehouse:
+            logger.error("No warehouse information found for USPS shipment - cannot create shipper configuration")
+            raise RuntimeError("USPS shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
+
+        return self._create_usps_shipment_internal(
+            order=order,
+            weight_lbs=weight_lbs,
+            package_dims=package_dims,
+            warehouse_shipper=shipper_from_warehouse,
+            label_format=label_format,
+            original_service_type=original_service_type
+        )
+
+    def _create_usps_shipment_internal(
+        self,
+        order,
+        weight_lbs: float,
+        package_dims: Dict[str, Any],
+        warehouse_shipper: Dict[str, Any],
+        label_format: str = "PDF",
+        original_service_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Internal USPS shipment creation with explicit shipper"""
         token = self._get_usps_access_token()
         if not token:
             raise RuntimeError("USPS OAuth token unavailable")
@@ -857,21 +1327,15 @@ class USPSShippingPlugin(BasePlugin):
         to = order.shipping_address
         is_domestic = to.country.code == 'US'
 
-        # Get shipper from warehouse (required)
-        shipper_from_warehouse = self._get_shipper_from_warehouse(order)
-        if not shipper_from_warehouse:
-            logger.error("No warehouse information found for USPS shipment - cannot create shipper configuration")
-            raise RuntimeError("USPS shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
-
         # Use original service type for API calls (uppercase with underscores)
         api_service_type = original_service_type.upper().replace(' ', '_') if original_service_type else "PRIORITY_MAIL"
 
         if is_domestic:
             url = f"{base_url}/labels/v3/label"
-            return self._create_domestic_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
+            return self._create_domestic_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, warehouse_shipper)
         else:
             url = f"{base_url}/international-labels/v3/international-label"
-            return self._create_international_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse)
+            return self._create_international_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, warehouse_shipper)
 
     def _create_domestic_shipment(self, url, order, service_type, weight_lbs, package_dims, label_format, token, shipper_from_warehouse):
         """Create domestic USPS shipment using correct payload structure"""
@@ -1438,87 +1902,160 @@ class USPSShippingPlugin(BasePlugin):
         if not address:
             return previous_value or []
 
-        weight = 0
-        for line in checkout.lines.all():
-            variant = line.variant
-            quantity = line.quantity
-            variant_weight = line.variant.weight
-            
-            if variant_weight:
-                if hasattr(variant_weight, 'value'):
-                    weight_value = float(variant_weight.value)
-                    if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
-                        weight_value = weight_value / 1000
-                else:
-                    weight_value = float(variant_weight)
-                
-                line_weight = quantity * weight_value
-                weight += line_weight
-            else:
-                logger.info(f"No weight found for variant {variant.id}")
-        
-        weight = max(weight, 0.1)  # Minimum weight
+        # Try multi-warehouse allocation first
+        warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
 
-        # Calculate package dimensions using smart packaging
-        packaging_type, package_dimensions = self._package_items_smart(checkout)
+        if len(warehouse_allocations) > 1:
+            # Multi-warehouse scenario
+            logger.debug(f"Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
 
-        available_services = self._get_usps_rates(address, weight, packaging_type, package_dimensions, checkout)
-        
-        usps_methods = []
-        for service in available_services:
-            service_type = service["service_type"]
-            service_name = service["service_name"]
-            rate = service["rate"]
-            external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+            warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
+            rates_by_warehouse = self._get_rates_for_warehouse_groups(checkout, warehouse_groups)
+            aggregated_rates = self._aggregate_rates_by_service(rates_by_warehouse)
 
-            usps_methods.append(
-                ShippingMethodData(
-                    id=external_id,
-                    name=service_name,
-                    price=rate,
+            usps_methods = []
+            for rate in aggregated_rates:
+                service_type = rate["service_type"]
+                service_name = rate["service_name"]
+                rate_amount = rate["rate"]
+                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+
+                usps_methods.append(
+                    ShippingMethodData(
+                        id=external_id,
+                        name=service_name,
+                        price=rate_amount,
+                    )
                 )
-            )
-            logger.info(f"Added USPS service: {service_name} - {rate}")
+                logger.info(f"Added USPS multi-warehouse service: {service_name} - {rate_amount}")
 
-        if not usps_methods:
-            logger.info("No USPS services available for this shipment")
-
-        # Store snapshot for later shipment creation (reuse calculated values)
-        if available_services:
+            # Cache multi-warehouse snapshot
             try:
-                # Convert dimensions to inches for USPS snapshot with minimum dimensions
-                weight_lbs = self._convert_kg_to_lbs(weight)
-                if package_dimensions["units"] == "CM":
-                    package_dims_in = {
-                        "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
-                        "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
-                        "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
-                        "units": "IN"
+                cache_key = self._get_cache_key(checkout)
+                if cache_key:
+                    snapshot = {
+                        "type": "multi_warehouse",
+                        "warehouse_groups": warehouse_groups,
+                        "rates_by_warehouse": {
+                            wh_id: {
+                                'rates': [{
+                                    'service_type': r['service_type'],
+                                    'service_name': r['service_name'],
+                                    'original_service_type': r.get('original_service_type', r['service_type']),
+                                    'amount': str(r['rate'].amount),
+                                    'currency': r['rate'].currency
+                                } for r in wh_data['rates']],
+                                'warehouse_name': wh_data['warehouse_name'],
+                                'packaging_type': wh_data['packaging_type'],
+                                'package_dimensions': wh_data['package_dimensions'],
+                                'total_weight_kg': wh_data['total_weight_kg']
+                            } for wh_id, wh_data in rates_by_warehouse.items()
+                        },
+                        "aggregated_rates": {
+                            r['service_type']: {
+                                'service_name': r['service_name'],
+                                'original_service_type': r['original_service_type'],
+                                'total_cost': float(r['rate'].amount),
+                                'currency': r['rate'].currency,
+                                'warehouse_breakdown': r['warehouse_breakdown']
+                            } for r in aggregated_rates
+                        }
                     }
-                else:
-                    package_dims_in = {
-                        "length": max(6, int(package_dimensions["length"])),
-                        "width": max(4, int(package_dimensions["width"])),
-                        "height": max(1, int(package_dimensions["height"])),
-                        "units": "IN"
-                    }
-
-                self._cache_rate_snapshot(
-                    checkout=checkout,
-                    weight_lbs=weight_lbs,
-                    packaging_type=packaging_type,
-                    package_dims=package_dims_in,
-                    rates=available_services,
-                )
+                    cache.set(cache_key, snapshot, timeout=15 * 60)
             except Exception as e:
-                logger.error(f"Failed to cache USPS rate snapshot: {e}")
+                logger.warning(f"USPS multi-warehouse snapshot capture failed: {e}")
 
-        return (previous_value or []) + usps_methods
+            return (previous_value or []) + usps_methods
+
+        else:
+            # Single warehouse or fallback scenario
+            logger.debug("Single warehouse or fallback scenario for USPS rates")
+
+            weight = 0
+            for line in checkout.lines.all():
+                variant = line.variant
+                quantity = line.quantity
+                variant_weight = line.variant.weight
+
+                if variant_weight:
+                    if hasattr(variant_weight, 'value'):
+                        weight_value = float(variant_weight.value)
+                        if hasattr(variant_weight, 'unit') and 'g' in str(variant_weight.unit):
+                            weight_value = weight_value / 1000
+                    else:
+                        weight_value = float(variant_weight)
+
+                    line_weight = quantity * weight_value
+                    weight += line_weight
+                else:
+                    logger.info(f"No weight found for variant {variant.id}")
+
+            weight = max(weight, 0.1)  # Minimum weight
+
+            # Calculate package dimensions using smart packaging
+            packaging_type, package_dimensions = self._package_items_smart(checkout)
+
+            available_services = self._get_usps_rates(address, weight, packaging_type, package_dimensions, checkout)
+
+            usps_methods = []
+            for service in available_services:
+                service_type = service["service_type"]
+                service_name = service["service_name"]
+                rate = service["rate"]
+                external_id = graphene.Node.to_global_id("app", f"{self.PLUGIN_ID}:{service_type.lower()}")
+
+                usps_methods.append(
+                    ShippingMethodData(
+                        id=external_id,
+                        name=service_name,
+                        price=rate,
+                    )
+                )
+                logger.info(f"Added USPS service: {service_name} - {rate}")
+
+            if not usps_methods:
+                logger.info("No USPS services available for this shipment")
+
+            # Store single warehouse snapshot for later shipment creation
+            if available_services:
+                try:
+                    # Convert dimensions to inches for USPS snapshot with minimum dimensions
+                    weight_lbs = self._convert_kg_to_lbs(weight)
+                    if package_dimensions["units"] == "CM":
+                        package_dims_in = {
+                            "length": max(6, int(self._convert_cm_to_inches(package_dimensions["length"]))),
+                            "width": max(4, int(self._convert_cm_to_inches(package_dimensions["width"]))),
+                            "height": max(1, int(self._convert_cm_to_inches(package_dimensions["height"]))),
+                            "units": "IN"
+                        }
+                    else:
+                        package_dims_in = {
+                            "length": max(6, int(package_dimensions["length"])),
+                            "width": max(4, int(package_dimensions["width"])),
+                            "height": max(1, int(package_dimensions["height"])),
+                            "units": "IN"
+                        }
+
+                    # Cache single warehouse snapshot
+                    cache_key = self._get_cache_key(checkout)
+                    if cache_key:
+                        snapshot = {
+                            "type": "single_warehouse",
+                            "weight_lbs": weight_lbs,
+                            "packaging_type": packaging_type,
+                            "package_dims": package_dims_in,
+                            "rates": available_services,
+                        }
+                        cache.set(cache_key, snapshot, timeout=15 * 60)
+                except Exception as e:
+                    logger.error(f"Failed to cache USPS single warehouse snapshot: {e}")
+
+            return (previous_value or []) + usps_methods
 
     def order_fully_paid(self, order, previous_value, **kwargs):
         """
         Create USPS label once the order is fully paid. Only act if this plugin owns
-        the selected shipping method and it's a USPS shipping method.
+        the selected shipping method and it's a USPS shipping method. Supports both single and multi-warehouse orders.
         """
         try:
             # First check if this order uses USPS shipping
@@ -1533,31 +2070,90 @@ class USPSShippingPlugin(BasePlugin):
             if selected_method_id is None:
                 return previous_value
 
-            # Check if snapshot exists before creating shipment
-            snap = self._load_snapshot_from_order(order)
-            if snap:
-                logger.info(f"USPSPlugin: Found existing snapshot: {snap}")
+            # Get cached snapshot to determine if multi-warehouse
+            cache_key = self._get_cache_key(order)
+            snapshot = None
+            if cache_key:
+                snapshot = cache.get(cache_key)
+
+            # Also try loading from order metadata if cache miss
+            if not snapshot:
+                snapshot = self._load_snapshot_from_order(order)
+
+            if not snapshot:
+                logger.warning(f"USPS plugin: No snapshot found for order {order.id}, falling back to single shipment")
+                # Fall back to single shipment creation
+                result = self.create_shipment(order, selected_method_id, label_format="PDF")
+
+                if hasattr(order, "store_value_in_private_metadata"):
+                    try:
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
+
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"USPS shipment created for order {order.id} but no tracking number received")
+
+                return previous_value
+
+            snapshot_type = snapshot.get('type', 'single_warehouse')
+
+            if snapshot_type == 'multi_warehouse':
+                logger.info(f"USPS plugin: Creating multi-warehouse shipments for order {order.id}")
+
+                # Extract service type from method ID
+                service_type = self._parse_service_from_method_id(selected_method_id)
+
+                # Create multiple shipments for different warehouses
+                warehouse_groups = snapshot.get('warehouse_groups', {})
+                shipment_results = self._create_shipments_for_warehouses(order, service_type, snapshot)
+
+                # Store all shipment results
+                if hasattr(order, "store_value_in_private_metadata") and shipment_results:
+                    try:
+                        all_results = {
+                            'type': 'multi_warehouse',
+                            'shipments': shipment_results,
+                            'total_shipments': len(shipment_results)
+                        }
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(all_results))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
+
+                # Create fulfillments for each warehouse
+                if shipment_results:
+                    self._create_multi_warehouse_fulfillments(order, shipment_results, warehouse_groups)
+                else:
+                    logger.error(f"USPS multi-warehouse shipments failed for order {order.id}")
+
             else:
-                logger.info("USPSPlugin: No snapshot found, will create from order data")
+                # Single warehouse scenario
+                logger.info(f"USPS plugin: Creating single shipment for order {order.id} with method {selected_method_id}")
+                result = self.create_shipment(order, selected_method_id, label_format="PDF", snapshot_override=snapshot)
 
-            result = self.create_shipment(order, selected_method_id, label_format="PDF")
-            tracking_numbers = result.get("tracking_numbers", [])
+                if hasattr(order, "store_value_in_private_metadata"):
+                    try:
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
 
-            if tracking_numbers:
-                # Create fulfillment with tracking number
-                self._create_order_fulfillment(order, tracking_numbers[0])
-            else:
-                logger.error(f"USPS shipment created for order {order.id} but no tracking number received")
-
-            if hasattr(order, "store_value_in_private_metadata"):
-                try:
-                    order.store_value_in_private_metadata(items=[
-                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
-                    ])
-                    order.save(update_fields=["private_metadata"])
-                except (TypeError, ValueError):
-                    # Skip if result is not JSON serializable
-                    pass
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"USPS shipment created for order {order.id} but no tracking number received")
 
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
