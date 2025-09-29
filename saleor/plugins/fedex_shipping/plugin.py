@@ -730,16 +730,21 @@ class FedExShippingPlugin(BasePlugin):
             try:
                 from saleor.warehouse.models import Warehouse
                 warehouse = Warehouse.objects.get(id=warehouse_override)
+                logger.info(f"FedEx: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse_override}) for order {order.id}")
                 shipper_from_warehouse = self._get_shipper_from_warehouse(order, warehouse)
+                logger.debug(f"FedEx: Retrieved shipper information from warehouse '{warehouse.name}'")
             except Exception as e:
-                logger.error(f"Failed to get warehouse {warehouse_override} for FedEx shipment: {e}")
+                logger.error(f"FedEx: Failed to get warehouse {warehouse_override} for shipment: {e}")
                 raise RuntimeError(f"FedEx shipping requires valid warehouse information. Warehouse {warehouse_override} not found.")
         else:
             # Use default warehouse allocation logic
+            logger.debug(f"FedEx: Using default warehouse allocation logic for order {order.id} shipment")
             shipper_from_warehouse = self._get_shipper_from_warehouse(order)
+            if shipper_from_warehouse:
+                logger.debug(f"FedEx: Retrieved shipper information from default warehouse allocation")
 
         if not shipper_from_warehouse:
-            logger.error("No warehouse information found for FedEx shipment - cannot create shipper configuration")
+            logger.error(f"FedEx: No warehouse information found for order {order.id} shipment - cannot create shipper configuration")
             raise RuntimeError("FedEx shipping requires warehouse address information. Please ensure the order has proper warehouse allocation.")
 
         shipper = shipper_from_warehouse
@@ -928,30 +933,39 @@ class FedExShippingPlugin(BasePlugin):
             return None
 
     def get_shipping_methods_for_checkout(self, checkout, previous_value):
+        logger.debug(f"FedEx: get_shipping_methods_for_checkout called for checkout {getattr(checkout, 'token', 'unknown')}")
         address = checkout.shipping_address
         if not address:
+            logger.debug("FedEx: No shipping address found, returning previous value")
             return previous_value or []
 
         try:
             # Step 1: Predict multi-warehouse allocation
             warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
+            logger.debug(f"FedEx: Warehouse allocation prediction returned {len(warehouse_allocations)} warehouses")
 
             if not warehouse_allocations:
                 # Fallback to single-warehouse logic
+                logger.info("FedEx: No warehouse allocations found, falling back to single-warehouse logic")
                 return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
             # Step 2: Group items by warehouse with packaging calculations
+            logger.debug(f"FedEx: Grouping items for {len(warehouse_allocations)} warehouses")
             warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
 
             if not warehouse_groups:
                 # Fallback to single-warehouse logic
+                logger.warning("FedEx: No warehouse groups created, falling back to single-warehouse logic")
                 return self._get_single_warehouse_shipping_methods(checkout, previous_value)
 
             # Step 3: Get rates for each warehouse group
+            logger.debug(f"FedEx: Getting rates for {len(warehouse_groups)} warehouse groups")
             warehouse_rates = self._get_rates_for_warehouse_groups(address, warehouse_groups, checkout)
 
             # Step 4: Aggregate rates by service type
+            logger.debug(f"FedEx: Aggregating rates from {len(warehouse_rates)} warehouses")
             available_services = self._aggregate_rates_by_service(warehouse_rates)
+            logger.info(f"FedEx: Multi-warehouse scenario resulted in {len(available_services)} aggregated services")
 
         except Exception as e:
             logger.error(f"Multi-warehouse rate calculation failed: {e}")
@@ -1063,7 +1077,7 @@ class FedExShippingPlugin(BasePlugin):
         }
 
         snapshot = {
-            "multi_warehouse": True,
+            "type": "multi_warehouse",
             "warehouse_groups": {
                 str(wid): {
                     "packaging_type": group_data["packaging_type"],
@@ -1097,6 +1111,8 @@ class FedExShippingPlugin(BasePlugin):
         # Store in cache for 15 minutes
         cache.set(cache_key, snapshot, timeout=15 * 60)
 
+        logger.debug(f"FedEx: Cached multi-warehouse snapshot for checkout {checkout.token}: type={snapshot.get('type')}, warehouses={list(snapshot.get('warehouse_groups', {}).keys())}")
+
     def _create_shipments_for_warehouses(self, order, selected_method_id: str, label_format: str = "PNG") -> List[Dict[str, Any]]:
         """Create separate FedEx shipments for each warehouse that has allocations
         Returns: [{'warehouse_id': int, 'shipment_result': {...}}]
@@ -1114,18 +1130,24 @@ class FedExShippingPlugin(BasePlugin):
             snap = self._load_snapshot_from_order(order)
             service_type = self._parse_service_from_method_id(selected_method_id)
 
+            logger.debug(f"FedEx: Processing shipments for warehouses: {list(warehouse_allocations.keys())}")
+
             for warehouse_id, allocation_data in warehouse_allocations.items():
                 try:
+                    logger.debug(f"FedEx: Creating shipment for warehouse {warehouse_id} with {len(allocation_data)} items")
+
                     # Get warehouse-specific data from snapshot if available
-                    if snap and snap.get("multi_warehouse") and str(warehouse_id) in snap.get("warehouse_groups", {}):
+                    if snap and snap.get("type") == "multi_warehouse" and str(warehouse_id) in snap.get("warehouse_groups", {}):
                         warehouse_group = snap["warehouse_groups"][str(warehouse_id)]
                         packaging_type = warehouse_group["packaging_type"]
                         package_dimensions = warehouse_group["package_dims"]
                         total_weight_kg = warehouse_group["total_weight_kg"]
+                        logger.debug(f"FedEx: Using snapshot data for warehouse {warehouse_id}: packaging={packaging_type}, weight={total_weight_kg}kg")
                     else:
                         # Fallback: calculate packaging for this warehouse's items
                         packaging_type, package_dimensions = self._calculate_packaging_for_allocation(allocation_data)
                         total_weight_kg = sum(item["weight_kg"] * item["quantity"] for item in allocation_data)
+                        logger.debug(f"FedEx: Using fallback calculation for warehouse {warehouse_id}: packaging={packaging_type}, weight={total_weight_kg}kg")
 
                     # Create shipment for this warehouse
                     shipment_result = self.create_shipment(
@@ -1487,6 +1509,7 @@ class FedExShippingPlugin(BasePlugin):
         """Predict which products will be allocated to which warehouses using Saleor's allocation strategy
         Returns: {warehouse_id: [{'variant': variant, 'quantity': int, 'weight_kg': float, 'dimensions_cm': dict}]}
         """
+        logger.debug(f"FedEx: Starting multi-warehouse allocation prediction for checkout {getattr(checkout, 'token', 'unknown')}")
         try:
             from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation, Warehouse
             from saleor.channel import AllocationStrategy
@@ -1631,10 +1654,14 @@ class FedExShippingPlugin(BasePlugin):
                         quantity_allocation_for_stocks[stock_data['pk']] += quantity_to_allocate
                         quantity_remaining -= quantity_to_allocate
 
+            logger.debug(f"FedEx: Multi-warehouse allocation prediction result: {len(warehouse_allocations)} warehouses involved")
+            for wh_id, allocations in warehouse_allocations.items():
+                total_items = sum(a['quantity'] for a in allocations)
+                logger.debug(f"FedEx: Warehouse {wh_id} allocated {total_items} items across {len(allocations)} variant allocations")
             return dict(warehouse_allocations)
 
         except Exception as e:
-            logger.exception(f"Failed to predict multi-warehouse allocation: {e}")
+            logger.exception(f"FedEx: Failed to predict multi-warehouse allocation: {e}")
             return {}
 
     def _group_items_by_warehouse(self, warehouse_allocations: Dict[int, List[Dict]]) -> Dict[int, Dict[str, Any]]:
@@ -1764,8 +1791,10 @@ class FedExShippingPlugin(BasePlugin):
                     # Get warehouse object for shipper information
                     warehouse = Warehouse.objects.filter(id=warehouse_id).first()
                     if not warehouse:
-                        logger.error(f"Warehouse {warehouse_id} not found")
+                        logger.error(f"FedEx: Warehouse {warehouse_id} not found")
                         continue
+
+                    logger.debug(f"FedEx: Getting rates for warehouse '{warehouse.name}' (ID: {warehouse_id}) with weight {group_data['total_weight_kg']}kg")
 
                     # Create a mock checkout-like object for this warehouse group
                     warehouse_checkout_context = {
@@ -1784,10 +1813,11 @@ class FedExShippingPlugin(BasePlugin):
                         checkout=warehouse_checkout_context
                     )
 
+                    logger.debug(f"FedEx: Retrieved {len(rates)} rates for warehouse '{warehouse.name}' (ID: {warehouse_id})")
                     warehouse_rates[warehouse_id] = rates
 
                 except Exception as e:
-                    logger.error(f"Failed to get rates for warehouse {warehouse_id}: {e}")
+                    logger.error(f"FedEx: Failed to get rates for warehouse {warehouse_id}: {e}")
                     warehouse_rates[warehouse_id] = []
 
             return warehouse_rates
@@ -1845,9 +1875,14 @@ class FedExShippingPlugin(BasePlugin):
             logger.exception(f"Failed to aggregate rates by service: {e}")
             return []
 
-    def _get_shipper_from_warehouse(self, checkout_or_order) -> Optional[Dict[str, Any]]:
+    def _get_shipper_from_warehouse(self, checkout_or_order, warehouse=None) -> Optional[Dict[str, Any]]:
         """Extract shipper information from checkout/order warehouse data if available"""
         try:
+            # If warehouse is explicitly provided, use it
+            if warehouse:
+                logger.debug(f"FedEx: Using explicitly provided warehouse '{warehouse.name}' (ID: {warehouse.id})")
+                return self._format_warehouse_as_shipper(warehouse)
+
             # Handle warehouse context (from multi-warehouse rate requests)
             if isinstance(checkout_or_order, dict) and 'warehouse' in checkout_or_order:
                 warehouse = checkout_or_order['warehouse']
@@ -1952,40 +1987,27 @@ class FedExShippingPlugin(BasePlugin):
             if selected_method_id is None:
                 return previous_value
 
-            # Check if this is a multi-warehouse order
-            snap = self._load_snapshot_from_order(order)
-            if snap and snap.get("multi_warehouse"):
-                # Handle multi-warehouse order
-                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, label_format="PNG")
+            # Get cached snapshot to determine if multi-warehouse
+            cache_key = self._get_cache_key(order)
+            snapshot = None
+            if cache_key:
+                snapshot = cache.get(cache_key)
+                logger.debug(f"FedEx: Found cached snapshot for order {order.id}: {snapshot is not None}")
+                if snapshot:
+                    logger.debug(f"FedEx: Cached snapshot type: {snapshot.get('type')}, warehouses: {list(snapshot.get('warehouse_groups', {}).keys())}")
 
-                if shipment_results:
-                    # Create fulfillments with warehouse-specific tracking numbers
-                    self._create_multi_warehouse_fulfillments(order, shipment_results)
-                else:
-                    logger.error(f"Failed to create multi-warehouse shipments for order {order.id}")
+            # Also try loading from order metadata if cache miss
+            if not snapshot:
+                snapshot = self._load_snapshot_from_order(order)
+                logger.debug(f"FedEx: Loaded snapshot from order metadata for order {order.id}: {snapshot is not None}")
+                if snapshot:
+                    logger.debug(f"FedEx: Metadata snapshot type: {snapshot.get('type')}, warehouses: {list(snapshot.get('warehouse_groups', {}).keys())}")
 
-                # Store all shipment results in metadata
-                if hasattr(order, "store_value_in_private_metadata"):
-                    try:
-                        order.store_value_in_private_metadata(items=[
-                            (f"{self.PLUGIN_ID}.multi_warehouse_shipments", json.dumps(shipment_results, default=str))
-                        ])
-                        order.save(update_fields=["private_metadata"])
-                    except (TypeError, ValueError):
-                        pass
-
-            else:
-                # Handle single-warehouse order (original logic)
+            if not snapshot:
+                logger.warning(f"FedEx: No snapshot found for order {order.id}, falling back to single shipment")
+                # Fall back to single shipment creation
                 result = self.create_shipment(order, selected_method_id, label_format="PNG")
-                tracking_numbers = result.get("tracking_numbers", [])
 
-                if tracking_numbers:
-                    # Create fulfillment with tracking number
-                    self._create_order_fulfillment(order, tracking_numbers[0])
-                else:
-                    logger.error(f"FedEx shipment created for order {order.id} but no tracking number received")
-
-                # Store single shipment result in metadata for reference
                 if hasattr(order, "store_value_in_private_metadata"):
                     try:
                         order.store_value_in_private_metadata(items=[
@@ -1995,12 +2017,70 @@ class FedExShippingPlugin(BasePlugin):
                     except (TypeError, ValueError):
                         pass
 
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"FedEx shipment created for order {order.id} but no tracking number received")
+
+                return previous_value
+
+            # Check snapshot type for multi-warehouse vs single-warehouse
+            snapshot_type = snapshot.get('type', snapshot.get('multi_warehouse', False) and 'multi_warehouse' or 'single_warehouse')
+            logger.info(f"FedEx: Processing order {order.id} with snapshot type: {snapshot_type}")
+
+            if snapshot_type == 'multi_warehouse' or snapshot.get('multi_warehouse'):
+                logger.info(f"FedEx: Creating multi-warehouse shipments for order {order.id}")
+                warehouse_groups = snapshot.get('warehouse_groups', {})
+                logger.debug(f"FedEx: Found {len(warehouse_groups)} warehouse groups for multi-warehouse order {order.id}")
+
+                # Create multiple shipments for different warehouses
+                shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, snapshot)
+
+                # Store all shipment results
+                if hasattr(order, "store_value_in_private_metadata") and shipment_results:
+                    all_results = {
+                        'type': 'multi_warehouse',
+                        'shipments': shipment_results,
+                        'total_shipments': len(shipment_results)
+                    }
+                    order.store_value_in_private_metadata(items=[
+                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(all_results, default=str))
+                    ])
+                    order.save(update_fields=["private_metadata"])
+
+                # Create fulfillments for each warehouse
+                if shipment_results:
+                    self._create_multi_warehouse_fulfillments(order, shipment_results, warehouse_groups)
+                else:
+                    logger.error(f"FedEx multi-warehouse shipments failed for order {order.id}")
+
+            else:
+                # Single warehouse scenario
+                logger.info(f"FedEx: Creating single shipment for order {order.id} with method {selected_method_id}")
+                result = self.create_shipment(order, selected_method_id, label_format="PNG", snapshot_override=snapshot)
+
+                if hasattr(order, "store_value_in_private_metadata"):
+                    try:
+                        order.store_value_in_private_metadata(items=[
+                            (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result, default=str))
+                        ])
+                        order.save(update_fields=["private_metadata"])
+                    except (TypeError, ValueError):
+                        pass
+
+                tracking_numbers = result.get("tracking_numbers", [])
+                if tracking_numbers:
+                    self._create_order_fulfillment(order, tracking_numbers[0])
+                else:
+                    logger.error(f"FedEx shipment created for order {order.id} but no tracking number received")
+
         except Exception as e:
             logger.exception("%s: order_fully_paid shipment error on order %s: %s",
                              self.PLUGIN_NAME, order.id, e)
         return previous_value
 
-    def _create_multi_warehouse_fulfillments(self, order, shipment_results):
+    def _create_multi_warehouse_fulfillments(self, order, shipment_results, warehouse_groups):
         """Create separate fulfillments for each warehouse with their tracking numbers"""
         try:
             from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
@@ -2008,46 +2088,59 @@ class FedExShippingPlugin(BasePlugin):
             from saleor.site.models import SiteSettings
             from collections import defaultdict
 
-            # Group tracking numbers by warehouse
-            warehouse_tracking = {result["warehouse_id"]: result["tracking_numbers"] for result in shipment_results}
-
-            # Build fulfillment line info grouped by warehouse
-            fulfillment_lines_for_warehouses = defaultdict(list)
-
-            for order_line in order.lines.all():
-                allocations = order_line.allocations.all()
-                for allocation in allocations:
-                    if allocation.quantity_allocated > 0:
-                        warehouse_id = allocation.stock.warehouse.id
-                        fulfillment_lines_for_warehouses[warehouse_id].append({
-                            "order_line": order_line,
-                            "quantity": allocation.quantity_allocated
-                        })
-
-            if not fulfillment_lines_for_warehouses:
-                logger.error(f"No warehouse allocations found for multi-warehouse FedEx order {order.id}")
-                return
-
             # Get required objects for fulfillment creation
             manager = get_plugins_manager(allow_replica=False)
             site_settings = SiteSettings.objects.first()
-
             if not site_settings:
-                logger.error(f"No site settings found for multi-warehouse FedEx order {order.id}")
+                logger.error("No site settings found, cannot create fulfillments")
                 return
 
-            # Create separate fulfillments for each warehouse with their tracking numbers
-            for warehouse_id, line_info in fulfillment_lines_for_warehouses.items():
-                tracking_numbers = warehouse_tracking.get(warehouse_id, [])
-                tracking_number = tracking_numbers[0] if tracking_numbers else None
+            # Create fulfillment for each warehouse that has a successful shipment
+            for shipment_result in shipment_results:
+                warehouse_id = shipment_result.get('warehouse_id')
+                tracking_numbers = shipment_result.get('tracking_numbers', [])
 
-                if tracking_number:
+                if not tracking_numbers:
+                    logger.warning(f"No tracking number for warehouse {warehouse_id} in FedEx order {order.id}")
+                    continue
+
+                tracking_number = tracking_numbers[0]  # Use first tracking number
+
+                # Get warehouse group info for this warehouse
+                warehouse_group = warehouse_groups.get(str(warehouse_id))  # Convert to string as keys might be strings
+                if not warehouse_group:
+                    logger.error(f"No warehouse group found for warehouse {warehouse_id}")
+                    continue
+
+                # Build fulfillment lines for this warehouse only
+                fulfillment_lines_for_warehouses: defaultdict[UUID, list[OrderFulfillmentLineInfo]] = defaultdict(list)
+
+                # Get allocated items for this warehouse from the group
+                allocated_items = warehouse_group.get('allocated_items', [])
+                for item_data in allocated_items:
+                    variant_id = item_data['variant_id']
+                    quantity = item_data['quantity']
+
+                    # Find the corresponding order line
+                    order_line = None
+                    for ol in order.lines.all():
+                        if ol.variant_id == variant_id:
+                            order_line = ol
+                            break
+
+                    if order_line:
+                        fulfillment_lines_for_warehouses[UUID(str(warehouse_id))].append({
+                            "order_line": order_line,
+                            "quantity": quantity
+                        })
+
+                if fulfillment_lines_for_warehouses:
                     # Create fulfillment for this warehouse
                     fulfillments = create_fulfillments(
                         user=None,
                         app=None,
                         order=order,
-                        fulfillment_lines_for_warehouses={warehouse_id: line_info},
+                        fulfillment_lines_for_warehouses=dict(fulfillment_lines_for_warehouses),
                         manager=manager,
                         site_settings=site_settings,
                         notify_customer=True,
@@ -2056,6 +2149,8 @@ class FedExShippingPlugin(BasePlugin):
                         allow_stock_to_be_exceeded=False,
                         tracking_number=tracking_number,
                     )
+                    logger.info(f"Created FedEx fulfillment for warehouse {warehouse_id} with tracking {tracking_number}")
+
 
         except Exception as e:
             logger.exception(f"Failed to create multi-warehouse fulfillments for FedEx order {order.id}: {e}")

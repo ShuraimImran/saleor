@@ -711,20 +711,29 @@ class UPSShippingPlugin(BasePlugin):
 
     # ----------------- Public: Saleor hook -----------------
     def get_shipping_methods_for_checkout(self, checkout, previous_value):
+        logger.debug(f"UPS: get_shipping_methods_for_checkout called for checkout {getattr(checkout, 'token', 'unknown')}")
         address = checkout.shipping_address
         if not address:
+            logger.debug("UPS: No shipping address found, returning previous value")
             return previous_value or []
 
         # Try multi-warehouse allocation first
         warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
+        logger.debug(f"UPS: Warehouse allocation prediction returned {len(warehouse_allocations)} warehouses")
 
         if len(warehouse_allocations) > 1:
             # Multi-warehouse scenario
-            logger.debug(f"Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
+            logger.info(f"UPS: Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
+            for wh_id in warehouse_allocations.keys():
+                logger.debug(f"UPS: Multi-warehouse checkout includes warehouse {wh_id}")
 
+            logger.debug(f"UPS: Grouping items for {len(warehouse_allocations)} warehouses")
             warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
+            logger.debug(f"UPS: Getting rates for {len(warehouse_groups)} warehouse groups")
             rates_by_warehouse = self._get_rates_for_warehouse_groups(checkout, warehouse_groups)
+            logger.debug(f"UPS: Aggregating rates from {len(rates_by_warehouse)} warehouses")
             aggregated_rates = self._aggregate_rates_by_service(rates_by_warehouse)
+            logger.info(f"UPS: Multi-warehouse scenario resulted in {len(aggregated_rates)} aggregated services")
 
             ups_methods: List[ShippingMethodData] = []
             for r in aggregated_rates:
@@ -762,7 +771,7 @@ class UPSShippingPlugin(BasePlugin):
 
         else:
             # Single warehouse or fallback scenario
-            logger.debug("Single warehouse or fallback scenario for UPS rates")
+            logger.info(f"UPS: Single warehouse or fallback scenario (found {len(warehouse_allocations)} warehouses)")
             packaging_code, dims_cm, total_weight_kg = self._choose_packaging(checkout)
             rates = self._ups_rate_request(address, packaging_code, dims_cm, total_weight_kg, checkout)
 
@@ -873,7 +882,20 @@ class UPSShippingPlugin(BasePlugin):
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
         url = f"{base}/api/shipments/v2403/ship"
 
-        shipper = self._get_shipper_from_warehouse(order, warehouse) or self._shipper_conf(order)
+        if warehouse:
+            logger.info(f"UPS: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse.id}) for order {order.id}")
+            shipper = self._get_shipper_from_warehouse(order, warehouse)
+            if shipper:
+                logger.debug(f"UPS: Retrieved shipper information from warehouse '{warehouse.name}'")
+            else:
+                logger.warning(f"UPS: Failed to get shipper from warehouse '{warehouse.name}', falling back to default")
+                shipper = self._shipper_conf(order)
+        else:
+            logger.debug(f"UPS: Using default warehouse allocation logic for order {order.id} shipment")
+            shipper = self._get_shipper_from_warehouse(order) or self._shipper_conf(order)
+            if shipper:
+                logger.debug(f"UPS: Retrieved shipper information from default warehouse allocation")
+
         recipient = self._recipient_from_order(order)
 
         def kg_to_lb(kg: float) -> str:
@@ -1703,6 +1725,7 @@ class UPSShippingPlugin(BasePlugin):
                 # Get warehouse object for shipper info
                 from saleor.warehouse.models import Warehouse
                 warehouse = Warehouse.objects.get(id=warehouse_id)
+                logger.debug(f"UPS: Getting rates for warehouse '{warehouse.name}' (ID: {warehouse_id}) with weight {group_info['packaging']['total_weight_kg']}kg")
 
                 packaging = group_info['packaging']
                 rates = self._ups_rate_request(
@@ -1713,6 +1736,7 @@ class UPSShippingPlugin(BasePlugin):
                     checkout,
                     warehouse=warehouse
                 )
+                logger.debug(f"UPS: Retrieved {len(rates)} rates for warehouse '{warehouse.name}' (ID: {warehouse_id})")
 
                 rates_by_warehouse[warehouse_id] = {
                     'rates': rates,
@@ -1721,7 +1745,7 @@ class UPSShippingPlugin(BasePlugin):
                 }
 
             except Exception as e:
-                logger.error(f"Failed to get UPS rates for warehouse {warehouse_id}: {e}")
+                logger.error(f"UPS: Failed to get rates for warehouse {warehouse_id}: {e}")
                 rates_by_warehouse[warehouse_id] = {
                     'rates': [],
                     'warehouse_name': group_info['warehouse_name'],

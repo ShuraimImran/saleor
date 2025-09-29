@@ -845,6 +845,7 @@ class USPSShippingPlugin(BasePlugin):
 
     def _predict_multi_warehouse_allocation(self, checkout):
         """Predict multi-warehouse allocation using Saleor's exact allocation strategy"""
+        logger.debug(f"USPS: Starting multi-warehouse allocation prediction for checkout {getattr(checkout, 'token', 'unknown')}")
         try:
             from saleor.warehouse.models import Stock, ChannelWarehouse, Allocation
             from saleor.channel import AllocationStrategy
@@ -963,10 +964,14 @@ class USPSShippingPlugin(BasePlugin):
                         quantity_allocation_for_stocks[stock_data['pk']] += quantity_to_allocate
                         remaining_quantity -= quantity_to_allocate
 
+            logger.debug(f"USPS: Multi-warehouse allocation prediction result: {len(warehouse_allocations)} warehouses involved")
+            for wh_id, allocations in warehouse_allocations.items():
+                total_items = sum(a['quantity'] for a in allocations)
+                logger.debug(f"USPS: Warehouse {wh_id} allocated {total_items} items across {len(allocations)} variant allocations")
             return dict(warehouse_allocations)
 
         except Exception as e:
-            logger.exception(f"Failed to predict multi-warehouse allocation: {e}")
+            logger.exception(f"USPS: Failed to predict multi-warehouse allocation: {e}")
             return {}
 
     def _group_items_by_warehouse(self, warehouse_allocations):
@@ -1038,6 +1043,7 @@ class USPSShippingPlugin(BasePlugin):
                 # Get warehouse object for shipper info
                 from saleor.warehouse.models import Warehouse
                 warehouse = Warehouse.objects.get(id=warehouse_id)
+                logger.debug(f"USPS: Getting rates for warehouse '{warehouse.name}' (ID: {warehouse_id}) with weight {group_info['total_weight_kg']}kg")
 
                 # Create mock checkout with warehouse-specific shipper for rate calculation
                 class MockCheckoutForRates:
@@ -1054,6 +1060,7 @@ class USPSShippingPlugin(BasePlugin):
                     group_info['package_dimensions'],
                     checkout=mock_checkout
                 )
+                logger.debug(f"USPS: Retrieved {len(rates)} rates for warehouse '{warehouse.name}' (ID: {warehouse_id})")
 
                 rates_by_warehouse[warehouse_id] = {
                     'rates': rates,
@@ -1064,7 +1071,7 @@ class USPSShippingPlugin(BasePlugin):
                 }
 
             except Exception as e:
-                logger.error(f"Failed to get USPS rates for warehouse {warehouse_id}: {e}")
+                logger.error(f"USPS: Failed to get rates for warehouse {warehouse_id}: {e}")
                 rates_by_warehouse[warehouse_id] = {
                     'rates': [],
                     'warehouse_name': group_info['warehouse_name'],
@@ -1123,9 +1130,11 @@ class USPSShippingPlugin(BasePlugin):
 
     def _create_shipments_for_warehouses(self, order, selected_service_type: str, snapshot):
         """Create multiple USPS shipments for multi-warehouse orders"""
+        logger.debug(f"USPS: Creating shipments for multi-warehouse order {order.id}")
         # Get the aggregated rate breakdown for this service
         aggregated_rates = snapshot.get('aggregated_rates', {})
         service_info = aggregated_rates.get(selected_service_type)
+        logger.debug(f"USPS: Parsed service type '{selected_service_type}' for multi-warehouse shipments")
 
         if not service_info:
             raise RuntimeError(f"No rate information found for USPS service {selected_service_type}")
@@ -1163,6 +1172,7 @@ class USPSShippingPlugin(BasePlugin):
                     }
 
                 # Create individual shipment for this warehouse
+                logger.debug(f"USPS: Creating shipment for warehouse {warehouse_id} with weight {total_weight_kg}kg")
                 result = self._create_usps_shipment_with_warehouse(
                     order=order,
                     weight_lbs=weight_lbs,
@@ -1170,6 +1180,7 @@ class USPSShippingPlugin(BasePlugin):
                     warehouse=warehouse,
                     original_service_type=service_info.get('original_service_type', selected_service_type)
                 )
+                logger.debug(f"USPS: Successfully created shipment for warehouse {warehouse_id}")
 
                 result['warehouse_id'] = warehouse_id
                 result['warehouse_name'] = warehouse_name
@@ -1183,6 +1194,7 @@ class USPSShippingPlugin(BasePlugin):
 
     def _create_multi_warehouse_fulfillments(self, order, shipment_results, warehouse_groups):
         """Create separate fulfillments for each warehouse with tracking numbers"""
+        logger.debug(f"USPS: Creating multi-warehouse fulfillments for order {order.id} with {len(shipment_results)} shipments")
         try:
             from saleor.order.actions import OrderFulfillmentLineInfo, create_fulfillments
             from saleor.plugins.manager import get_plugins_manager
@@ -1264,11 +1276,14 @@ class USPSShippingPlugin(BasePlugin):
         original_service_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create USPS shipment with explicit warehouse information"""
+        logger.info(f"USPS: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse.id}) for order {order.id}")
         try:
             # Get shipper info from the specific warehouse
             shipper = self._get_shipper_from_warehouse(order, warehouse)
             if not shipper:
+                logger.error(f"USPS: Cannot get shipper information from warehouse '{warehouse.name}' (ID: {warehouse.id})")
                 raise RuntimeError(f"Cannot get shipper information from warehouse {warehouse.id}")
+            logger.debug(f"USPS: Retrieved shipper information from warehouse '{warehouse.name}'")
 
             # Use existing shipment creation logic but with warehouse-specific shipper
             return self._create_usps_shipment_internal(
@@ -1280,7 +1295,7 @@ class USPSShippingPlugin(BasePlugin):
                 original_service_type=original_service_type
             )
         except Exception as e:
-            logger.error(f"Failed to create USPS shipment with warehouse {warehouse.id}: {e}")
+            logger.error(f"USPS: Failed to create shipment with warehouse '{warehouse.name}' (ID: {warehouse.id}): {e}")
             raise
 
     def _create_usps_shipment(
@@ -1317,6 +1332,7 @@ class USPSShippingPlugin(BasePlugin):
         original_service_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Internal USPS shipment creation with explicit shipper"""
+        logger.debug(f"USPS: Creating shipment for order {order.id} with weight {weight_lbs}lbs")
         token = self._get_usps_access_token()
         if not token:
             raise RuntimeError("USPS OAuth token unavailable")
@@ -1329,11 +1345,14 @@ class USPSShippingPlugin(BasePlugin):
 
         # Use original service type for API calls (uppercase with underscores)
         api_service_type = original_service_type.upper().replace(' ', '_') if original_service_type else "PRIORITY_MAIL"
+        logger.debug(f"USPS: Using service type '{api_service_type}' for shipment API call")
 
         if is_domestic:
+            logger.debug(f"USPS: Creating domestic shipment for order {order.id}")
             url = f"{base_url}/labels/v3/label"
             return self._create_domestic_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, warehouse_shipper)
         else:
+            logger.debug(f"USPS: Creating international shipment for order {order.id}")
             url = f"{base_url}/international-labels/v3/international-label"
             return self._create_international_shipment(url, order, api_service_type, weight_lbs, package_dims, label_format, token, warehouse_shipper)
 
@@ -1897,21 +1916,29 @@ class USPSShippingPlugin(BasePlugin):
             return False
 
     def get_shipping_methods_for_checkout(self, checkout, previous_value):
-        logger.info("USPSPlugin: get_shipping_methods_for_checkout called")
+        logger.debug(f"USPS: get_shipping_methods_for_checkout called for checkout {getattr(checkout, 'token', 'unknown')}")
         address = checkout.shipping_address
         if not address:
+            logger.debug("USPS: No shipping address found, returning previous value")
             return previous_value or []
 
         # Try multi-warehouse allocation first
         warehouse_allocations = self._predict_multi_warehouse_allocation(checkout)
+        logger.debug(f"USPS: Warehouse allocation prediction returned {len(warehouse_allocations)} warehouses")
 
         if len(warehouse_allocations) > 1:
             # Multi-warehouse scenario
-            logger.debug(f"Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
+            logger.info(f"USPS: Multi-warehouse checkout detected: {len(warehouse_allocations)} warehouses")
+            for wh_id in warehouse_allocations.keys():
+                logger.debug(f"USPS: Multi-warehouse checkout includes warehouse {wh_id}")
 
+            logger.debug(f"USPS: Grouping items for {len(warehouse_allocations)} warehouses")
             warehouse_groups = self._group_items_by_warehouse(warehouse_allocations)
+            logger.debug(f"USPS: Getting rates for {len(warehouse_groups)} warehouse groups")
             rates_by_warehouse = self._get_rates_for_warehouse_groups(checkout, warehouse_groups)
+            logger.debug(f"USPS: Aggregating rates from {len(rates_by_warehouse)} warehouses")
             aggregated_rates = self._aggregate_rates_by_service(rates_by_warehouse)
+            logger.info(f"USPS: Multi-warehouse scenario resulted in {len(aggregated_rates)} aggregated services")
 
             usps_methods = []
             for rate in aggregated_rates:
@@ -1969,7 +1996,7 @@ class USPSShippingPlugin(BasePlugin):
 
         else:
             # Single warehouse or fallback scenario
-            logger.debug("Single warehouse or fallback scenario for USPS rates")
+            logger.info(f"USPS: Single warehouse or fallback scenario (found {len(warehouse_allocations)} warehouses)")
 
             weight = 0
             for line in checkout.lines.all():
@@ -2105,7 +2132,9 @@ class USPSShippingPlugin(BasePlugin):
             snapshot_type = snapshot.get('type', 'single_warehouse')
 
             if snapshot_type == 'multi_warehouse':
-                logger.info(f"USPS plugin: Creating multi-warehouse shipments for order {order.id}")
+                logger.info(f"USPS: Creating multi-warehouse shipments for order {order.id}")
+                warehouse_groups = snapshot.get('warehouse_groups', {})
+                logger.debug(f"USPS: Found {len(warehouse_groups)} warehouse groups for multi-warehouse order {order.id}")
 
                 # Extract service type from method ID
                 service_type = self._parse_service_from_method_id(selected_method_id)
@@ -2137,7 +2166,7 @@ class USPSShippingPlugin(BasePlugin):
 
             else:
                 # Single warehouse scenario
-                logger.info(f"USPS plugin: Creating single shipment for order {order.id} with method {selected_method_id}")
+                logger.info(f"USPS: Creating single shipment for order {order.id} with method {selected_method_id}")
                 result = self.create_shipment(order, selected_method_id, label_format="PDF", snapshot_override=snapshot)
 
                 if hasattr(order, "store_value_in_private_metadata"):
