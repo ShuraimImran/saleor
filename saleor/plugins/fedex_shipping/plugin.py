@@ -46,6 +46,34 @@ class FedExShippingPlugin(BasePlugin):
             "help_text": "FedEx Account Number",
             "label": "Account Number",
         },
+        {
+            "name": "base_charges",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "FedEx Base Charges",
+            "label": "FedEx Base Charges",
+        },
+        {
+            "name": "required_subtotal",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Required sub total to show this shipping method",
+            "label": "FedEx required sub total",
+        },
+        {
+            "name": "percentage_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "percentage you want calculated based on the orders subtotal. When this feature is used it will add the calculated amount to the Base Charge and/or Product Handling amount(s)",
+            "label": "FedEx percentage charge",
+        },
+        {
+            "name": "minimum_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "This field offers a place to enter an amount that is the minimum amount for any order using this method",
+            "label": "FedEx minimum charge",
+        },
         # Origin data will be extracted from warehouse automatically
         {
             "name": "use_production",
@@ -71,6 +99,21 @@ class FedExShippingPlugin(BasePlugin):
             "type": ConfigurationTypeField.SECRET,
             "help_text": "FedEx Account Number",
             "label": "Account Number",
+        },
+        "base_charges": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "FedEx Base Charges",
+            "label": "Base Charges",
+        },
+        "required_subtotal": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Required sub total to show this shipping method",
+            "label": "Required sub total",
+        },
+        "percentage_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "percentage you want calculated based on the orders subtotal. When this feature is used it will add the calculated amount to the Base Charge and/or Product Handling amount(s)",
+            "label": "Percentage Charge",
         },
         # Origin data extracted from warehouse automatically
         "use_production": {
@@ -516,7 +559,7 @@ class FedExShippingPlugin(BasePlugin):
         }
 
     
-    def _get_all_fedex_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None):
+    def _get_all_fedex_rates(self, address, weight_kg, packaging_type, package_dimensions, checkout=None, warehouse=None):
         """Get all available FedEx shipping rates in a single API call"""
         token = self._get_fedex_access_token()
         if not token:
@@ -527,7 +570,7 @@ class FedExShippingPlugin(BasePlugin):
             "postalCode": address.postal_code,
             "countryCode": address.country.code,
         }
-        
+
         if address.city:
             recipient_address["city"] = address.city
         if address.country_area:
@@ -536,10 +579,10 @@ class FedExShippingPlugin(BasePlugin):
             recipient_address["streetLines"] = [address.street_address_1]
             if address.street_address_2:
                 recipient_address["streetLines"].append(address.street_address_2)
-        
+
         recipient_address["residential"] = True
         # Get shipper address from warehouse data
-        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout)
+        shipper_from_warehouse = self._get_shipper_from_warehouse(checkout, warehouse)
         if not shipper_from_warehouse:
             logger.error("No warehouse information found for FedEx rate request - cannot determine origin address")
             raise RuntimeError("FedEx shipping requires warehouse address information. Please ensure proper warehouse allocation.")
@@ -630,6 +673,20 @@ class FedExShippingPlugin(BasePlugin):
                     shipment = detail["ratedShipmentDetails"][0]
                     amount = Decimal(shipment["totalNetCharge"])
                     currency = shipment["currency"]
+                    logger.debug(f"FedEx: Service {service_type} ({service_name}) amount: {amount} {currency}")
+
+                    # Apply shipping calculation adjustments
+                    if checkout:
+                        subtotal = checkout.subtotal.gross.amount
+                        base_charge = Decimal(self._get_config_value('base_charges', '0') or '0')
+                        percentage_charge = Decimal(self._get_config_value('percentage_charge', '0') or '0')
+                        minimum_charge = Decimal(self._get_config_value('minimum_charge', '0') or '0')
+
+                        # Formula: max(base_charge + fedex_rate + (subtotal × percentage_charge/100), minimum_charge)
+                        adjusted_amount = base_charge + amount + (subtotal * percentage_charge / 100)
+                        logger.debug(f"FedEx: Adjusted shipping amount before minimum check: {adjusted_amount} (base: {base_charge}, fedex: {amount}, subtotal: {subtotal}, percentage: {percentage_charge})")
+                        final_amount = max(adjusted_amount, minimum_charge)
+                        amount = final_amount
 
                     available_services.append({
                         "service_type": service_type,
@@ -937,6 +994,13 @@ class FedExShippingPlugin(BasePlugin):
         address = checkout.shipping_address
         if not address:
             logger.debug("FedEx: No shipping address found, returning previous value")
+            return previous_value or []
+
+        # Check required subtotal condition
+        required_subtotal = Decimal(self._get_config_value('required_subtotal', '0') or '0')
+        checkout_subtotal = checkout.subtotal.gross.amount
+        if checkout_subtotal < required_subtotal:
+            logger.debug(f"FedEx: Checkout subtotal {checkout_subtotal} is less than required {required_subtotal}, skipping FedEx methods")
             return previous_value or []
 
         logger.debug(f"FedEx: Processing checkout for shipping to {address.country.code} {address.postal_code}")
@@ -1812,21 +1876,14 @@ class FedExShippingPlugin(BasePlugin):
 
                     logger.debug(f"FedEx: Getting rates for warehouse '{warehouse.name}' (ID: {warehouse_id}) with weight {group_data['total_weight_kg']}kg")
 
-                    # Create a mock checkout-like object for this warehouse group
-                    warehouse_checkout_context = {
-                        'warehouse': warehouse,
-                        'group_data': group_data,
-                        'address': checkout.shipping_address,
-                        'channel': checkout.channel
-                    }
-
                     # Get rates for this warehouse group
                     rates = self._get_all_fedex_rates(
                         address=address,
                         weight_kg=group_data['total_weight_kg'],
                         packaging_type=group_data['packaging_type'],
                         package_dimensions=group_data['package_dims'],
-                        checkout=warehouse_checkout_context
+                        checkout=checkout,
+                        warehouse=warehouse
                     )
 
                     logger.debug(f"FedEx: Retrieved {len(rates)} rates for warehouse '{warehouse.name}' (ID: {warehouse_id})")

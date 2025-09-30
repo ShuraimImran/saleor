@@ -25,6 +25,34 @@ class USPSShippingPlugin(BasePlugin):
         {"name": "client_id", "value": ""},
         {"name": "client_secret", "value": ""},
         {"name": "use_production", "value": "false"},
+        {
+            "name": "base_charges",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Base charge added to every order using this shipping method",
+            "label": "Base Charges",
+        },
+        {
+            "name": "required_subtotal",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum cart subtotal required to show this shipping method",
+            "label": "Required Subtotal",
+        },
+        {
+            "name": "percentage_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Percentage of order subtotal to add to shipping cost",
+            "label": "Percentage Charge",
+        },
+        {
+            "name": "minimum_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum shipping charge for any order using this method",
+            "label": "Minimum Charge",
+        },
     ]
     
     CONFIG_STRUCTURE = {
@@ -43,6 +71,26 @@ class USPSShippingPlugin(BasePlugin):
             "type": ConfigurationTypeField.BOOLEAN,
             "help_text": "Use production USPS API",
             "label": "Use Production API",
+        },
+        "base_charges": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Base charge added to every order using this shipping method",
+            "label": "Base Charges",
+        },
+        "required_subtotal": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum cart subtotal required to show this shipping method",
+            "label": "Required Subtotal",
+        },
+        "percentage_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Percentage of order subtotal to add to shipping cost",
+            "label": "Percentage Charge",
+        },
+        "minimum_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum shipping charge for any order using this method",
+            "label": "Minimum Charge",
         },
     }
 
@@ -478,11 +526,11 @@ class USPSShippingPlugin(BasePlugin):
         }
 
         if self._is_domestic_shipping(address):
-            return self._get_domestic_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip)
+            return self._get_domestic_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout)
         else:
-            return self._get_international_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip)
+            return self._get_international_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout)
 
-    def _get_domestic_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip):
+    def _get_domestic_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout=None):
         """Get all domestic rates using shipping options API"""
         payload = {
             "pricingOptions": [{
@@ -512,14 +560,14 @@ class USPSShippingPlugin(BasePlugin):
                 data = response.json()
                 options = data.get('pricingOptions', [{}])[0].get('shippingOptions', [])
                 logger.info(f"USPS domestic options: {len(options)} found")
-                return self._parse_shipping_options(options)
+                return self._parse_shipping_options(options, checkout)
             else:
                 logger.warning(f"USPS domestic API returned {response.status_code}: {response.text}")
-                return self._get_fallback_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip)
+                return self._get_fallback_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout)
 
         except Exception as e:
             logger.error(f"USPS domestic API error: {e}")
-            return self._get_fallback_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip)
+            return self._get_fallback_rates(headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout)
 
     def _format_service_name(self, mail_class: str) -> tuple[str, str]:
         """Format service name and return both original and display versions"""
@@ -539,7 +587,7 @@ class USPSShippingPlugin(BasePlugin):
 
         return mail_class, display_name
 
-    def _parse_shipping_options(self, options):
+    def _parse_shipping_options(self, options, checkout=None):
         """Parse shipping options from API response"""
         services = []
 
@@ -548,19 +596,32 @@ class USPSShippingPlugin(BasePlugin):
             rate_options = option.get('rateOptions', [])
 
             if rate_options:
-                price = rate_options[0].get('totalBasePrice', 0)
+                price = Decimal(str(rate_options[0].get('totalBasePrice', 0)))
+
+                # Apply shipping calculation adjustments
+                if checkout:
+                    subtotal = checkout.subtotal.gross.amount
+                    base_charge = Decimal(self._get_config_value('base_charges', '0') or '0')
+                    percentage_charge = Decimal(self._get_config_value('percentage_charge', '0') or '0')
+                    minimum_charge = Decimal(self._get_config_value('minimum_charge', '0') or '0')
+
+                    # Formula: max(base_charge + usps_rate + (subtotal × percentage_charge/100), minimum_charge)
+                    adjusted_amount = base_charge + price + (subtotal * percentage_charge / 100)
+                    final_amount = max(adjusted_amount, minimum_charge)
+                    price = final_amount
+
                 original_service_type, display_service_name = self._format_service_name(mail_class)
 
                 services.append({
                     "service_type": original_service_type,
                     "service_name": display_service_name,
                     "original_service_type": original_service_type,  # Store original for API calls
-                    "rate": Money(Decimal(str(price)), "USD")
+                    "rate": Money(price, "USD")
                 })
 
         return services
 
-    def _get_international_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip):
+    def _get_international_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout=None):
         """Get international rates using shipments API"""
         payload = {
             "pricingOptions": [{
@@ -595,13 +656,13 @@ class USPSShippingPlugin(BasePlugin):
             
             data = response.json()
             options = data.get('pricingOptions', [{}])[0].get('shippingOptions', [])
-            return self._parse_shipping_options(options)
-            
+            return self._parse_shipping_options(options, checkout)
+
         except Exception as e:
             logger.error(f"International API error: {e}")
             return []
 
-    def _get_fallback_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip):
+    def _get_fallback_rates(self, headers, base_url, address, weight_lbs, package_dims, origin_zip, checkout=None):
         """Fallback to individual rate calls using concurrent requests"""
         import concurrent.futures
 
@@ -1920,6 +1981,13 @@ class USPSShippingPlugin(BasePlugin):
         address = checkout.shipping_address
         if not address:
             logger.debug("USPS: No shipping address found, returning previous value")
+            return previous_value or []
+
+        # Check required subtotal condition
+        required_subtotal = Decimal(self._get_config_value('required_subtotal', '0') or '0')
+        checkout_subtotal = checkout.subtotal.gross.amount
+        if checkout_subtotal < required_subtotal:
+            logger.debug(f"USPS: Checkout subtotal {checkout_subtotal} is less than required {required_subtotal}, skipping USPS methods")
             return previous_value or []
 
         # Try multi-warehouse allocation first

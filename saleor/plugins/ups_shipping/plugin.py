@@ -96,6 +96,35 @@ class UPSShippingPlugin(BasePlugin):
             "help_text": "UPS environment: production or sandbox",
             "label": "UPS Environment",
         },
+        # Shipping Calculation
+        {
+            "name": "base_charges",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Base charge added to every order using this shipping method",
+            "label": "Base Charges",
+        },
+        {
+            "name": "required_subtotal",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum cart subtotal required to show this shipping method",
+            "label": "Required Subtotal",
+        },
+        {
+            "name": "percentage_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Percentage of order subtotal to add to shipping cost",
+            "label": "Percentage Charge",
+        },
+        {
+            "name": "minimum_charge",
+            "value": "0",
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum shipping charge for any order using this method",
+            "label": "Minimum Charge",
+        },
     ]
 
     CONFIG_STRUCTURE = {
@@ -169,6 +198,26 @@ class UPSShippingPlugin(BasePlugin):
             "type": ConfigurationTypeField.STRING,
             "help_text": "UPS environment: production or sandbox",
             "label": "UPS Environment",
+        },
+        "base_charges": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Base charge added to every order using this shipping method",
+            "label": "Base Charges",
+        },
+        "required_subtotal": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum cart subtotal required to show this shipping method",
+            "label": "Required Subtotal",
+        },
+        "percentage_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Percentage of order subtotal to add to shipping cost",
+            "label": "Percentage Charge",
+        },
+        "minimum_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "Minimum shipping charge for any order using this method",
+            "label": "Minimum Charge",
         },
     }
 
@@ -643,6 +692,18 @@ class UPSShippingPlugin(BasePlugin):
                             }
                         )
 
+                # Apply shipping calculation adjustments
+                if checkout:
+                    subtotal = checkout.subtotal.gross.amount
+                    base_charge = Decimal(self._get("base_charges", "0") or "0")
+                    percentage_charge = Decimal(self._get("percentage_charge", "0") or "0")
+                    minimum_charge = Decimal(self._get("minimum_charge", "0") or "0")
+
+                    # Formula: max(base_charge + ups_rate + (subtotal × percentage_charge/100), minimum_charge)
+                    adjusted_amount = base_charge + amount + (subtotal * percentage_charge / 100)
+                    final_amount = max(adjusted_amount, minimum_charge)
+                    amount = final_amount
+
                 methods.append(
                     {
                         "service_code": code,
@@ -669,6 +730,13 @@ class UPSShippingPlugin(BasePlugin):
         address = checkout.shipping_address
         if not address:
             logger.debug("UPS: No shipping address found, returning previous value")
+            return previous_value or []
+
+        # Check required subtotal condition
+        required_subtotal = Decimal(self._get("required_subtotal", "0") or "0")
+        checkout_subtotal = checkout.subtotal.gross.amount
+        if checkout_subtotal < required_subtotal:
+            logger.debug(f"UPS: Checkout subtotal {checkout_subtotal} is less than required {required_subtotal}, skipping UPS methods")
             return previous_value or []
 
         # Try multi-warehouse allocation first
