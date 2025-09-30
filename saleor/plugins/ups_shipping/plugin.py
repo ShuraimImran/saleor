@@ -499,9 +499,7 @@ class UPSShippingPlugin(BasePlugin):
         token = self._ups_token()
 
         if not token:
-
             logger.error("UPS: missing OAuth token")
-
             return []
 
         env = self._get("ups_environment", "production").lower()
@@ -512,9 +510,8 @@ class UPSShippingPlugin(BasePlugin):
             else "https://wwwcie.ups.com"
         )
 
-        url = f"{base}/api/rating/v2403/shop"  # UPS Rating API; RequestOption 'Shop' returns all services :contentReference[oaicite:3]{index=3}
+        url = f"{base}/api/rating/v2409/shop"  # UPS Rating API; RequestOption 'Shop' returns all services :contentReference[oaicite:3]{index=3}
 
-        # Try to get shipper from warehouse - required for UPS rating
         shipper_from_warehouse = self._get_shipper_from_warehouse(checkout, warehouse)
         if shipper_from_warehouse:
             logger.debug("Using warehouse information for UPS rate request")
@@ -568,29 +565,26 @@ class UPSShippingPlugin(BasePlugin):
                 "Code": "03"
             },  # Placeholder; UPS ignores when RequestOption=Shop
             "Package": [pkg],
-            # "PaymentDetails": {
-            #     "ShipmentCharge": [
-            #         {
-            #             "Type": "01",  # 01 = Transportation
-            #             "BillShipper": {
-            #                 "AccountNumber": self._get("account_number")
-            #             }
-            #         }
-            #     ]
-            # },
+            "PaymentDetails": {
+                "ShipmentCharge": [
+                    {
+                        "Type": "01",  # 01 = Transportation
+                        "BillShipper": {
+                            "AccountNumber": self._get("account_number")
+                        }
+                    }
+                ]
+            },
             "ShipmentRatingOptions": {
                 "NegotiatedRatesIndicator": "Y"
                 # "RateChartIndicator": "Y"
             },
             "DeliveryTimeInformation": {
                 "PackageBillType": "03"
-            },  # Bill receiver? adjust as needed
+            }, 
         }
 
-        # Optional: Saturday Delivery request
-
         if str(self._get("use_saturday_delivery", "false")).lower() == "true":
-
             shipment.setdefault("ShipmentServiceOptions", {})[
                 "SaturdayDeliveryIndicator"
             ] = "1"
@@ -615,59 +609,32 @@ class UPSShippingPlugin(BasePlugin):
 
 
             resp = requests.post(url, headers=headers, json=payload, timeout=45)
-
             resp.raise_for_status()
-
             data = resp.json()
-
-            # Parse rates
-
             rated = data.get("RateResponse", {}).get("RatedShipment", [])
-
             methods = []
-
             for r in rated:
-
                 svc = r.get("Service", {})
-
                 code = svc.get("Code", "")
-
                 name = svc.get("Description") or self.UPS_SERVICE_NAMES.get(
                     code, f"UPS {code}"
                 )
 
-                # totals
-
                 total = r.get("TotalCharges", {})
-
                 amount = Decimal(str(total.get("MonetaryValue", "0")))
-
                 currency = total.get("CurrencyCode", "USD")
-
-                # extras for logs/UI
-
                 billing_weight = r.get("BillingWeight", {}).get("Weight")
-
                 trans = r.get("TransportationCharges", {}).get("MonetaryValue")
-
                 svc_opts = r.get("ServiceOptionsCharges", {}).get("MonetaryValue")
-
                 delivery = r.get("GuaranteedDelivery", {})
-
                 alerts = [
                     a.get("Description")
                     for a in r.get("RatedShipmentAlert", [])
                     if a.get("Description")
                 ]
-
-                # itemized surcharges (per package)
-
                 items = []
-
                 for p in r.get("RatedPackage", []):
-
                     for ch in p.get("ItemizedCharges", []) or []:
-
                         items.append(
                             {
                                 "code": ch.get("Code"),
@@ -676,7 +643,6 @@ class UPSShippingPlugin(BasePlugin):
                             }
                         )
 
-
                 methods.append(
                     {
                         "service_code": code,
@@ -684,29 +650,17 @@ class UPSShippingPlugin(BasePlugin):
                         "rate": Money(amount, currency),
                     }
                 )
-
             return methods
-
         except requests.exceptions.RequestException as e:
-
             logger.error(f"UPS Rate error: {e}")
-
             if getattr(e, "response", None) is not None:
-
                 try:
-
                     logger.error(f"UPS Rate error body: {e.response.text[:4000]}")
-
                 except Exception:
-
                     pass
-
             return []
-
         except Exception as e:
-
             logger.error(f"UPS Rate unexpected error: {e}")
-
             return []
 
     # ----------------- Public: Saleor hook -----------------
@@ -840,16 +794,20 @@ class UPSShippingPlugin(BasePlugin):
     def _recipient_from_order(self, order) -> Dict[str, Any]:
         to = order.shipping_address
         addr_lines = [x for x in [to.street_address_1, to.street_address_2] if x]
+        phoneNumber = str(to.phone or "").replace("+", "") if to.phone else "0000000000"
         return {
             "Name": f"{(to.first_name or '').strip()} {(to.last_name or '').strip()}".strip() or (getattr(order, "user_email", "") or "Recipient"),
             "Address": {
-                "AddressLine": addr_lines[:3] or ["."],
-                "City": to.city,
-                "StateProvinceCode": to.country_area or "",
-                "PostalCode": to.postal_code,
-                "CountryCode": to.country.code,
-                "ResidentialAddressIndicator": True,
+            "AddressLine": addr_lines[:3] if addr_lines else ["."],
+            "City": to.city,
+            "StateProvinceCode": to.country_area or "",
+            "PostalCode": to.postal_code,
+            "CountryCode": to.country.code,
+            "ResidentialAddressIndicator": True,
             },
+            "Phone": {
+            "Number": phoneNumber,
+            }
         }
 
     def _parse_service_from_method_id(self, method_id: str) -> str:
@@ -899,23 +857,19 @@ class UPSShippingPlugin(BasePlugin):
 
         env = str(self._get("ups_environment", "production")).lower()
         base = "https://onlinetools.ups.com" if env == "production" else "https://wwwcie.ups.com"
-        url = f"{base}/api/shipments/v2403/ship"
+        url = f"{base}/api/shipments/v2409/ship"
 
-        # if warehouse:
-        #     logger.info(f"UPS: Creating shipment using warehouse '{warehouse.name}' (ID: {warehouse.id}) for order {order.id}")
-        #     shipper = self._get_shipper_from_warehouse(order, warehouse)
-        #     if shipper:
-        #         logger.debug(f"UPS: Retrieved shipper information from warehouse '{warehouse.name}'")
-        #     else:
-        #         logger.warning(f"UPS: Failed to get shipper from warehouse '{warehouse.name}', falling back to default")
-        #         shipper = self._shipper_conf(order)
-        # else:
         logger.debug(f"UPS: Using default warehouse allocation logic for order {order.id} shipment")
         shipper = self._get_shipper_from_warehouse(order) or self._shipper_conf(order)
-        if shipper:
-            logger.debug(f"UPS: Retrieved shipper information from default warehouse allocation")
-
         recipient = self._recipient_from_order(order)
+
+        if "Phone" in shipper and isinstance(shipper["Phone"], str):
+            shipper["Phone"] = {"Number": shipper["Phone"].replace("+", "")}
+        if "Phone" in recipient and isinstance(recipient["Phone"], str):
+            recipient["Phone"] = {"Number": recipient["Phone"].replace("+", "")}
+
+        shipper.setdefault("AttentionName", shipper.get("Name", "Shipper Contact"))
+        recipient.setdefault("AttentionName", recipient.get("Name", "Recipient Contact"))
 
         def kg_to_lb(kg: float) -> str:
             return str(max(0.1, round(kg * 2.2046226218, 1)))
@@ -934,46 +888,63 @@ class UPSShippingPlugin(BasePlugin):
         if fmt not in {"PNG", "GIF", "ZPL", "EPL", "SPL"}:
             fmt = "PNG"
 
-        label_spec = {
-            "LabelImageFormat": {"Code": fmt},
-            "LabelStockSize": {"Width": "4", "Height": "6"},
-        }
+        label_spec = {"LabelImageFormat": {"Code": fmt}}
 
         acct = self._get("account_number")
         if not acct:
             raise RuntimeError("UPS account_number (ShipperNumber) is required for label creation.")
 
         shipment = {
+            "ShipmentRequest": {
             "Shipment": {
+                "Description": "Order shipment",
                 "Shipper": shipper,
-                "ShipTo": recipient,
+                "ShipTo": {
+                    **recipient,
+                    "Address": {
+                        **recipient["Address"],
+                        "Residential": " "
+                    }
+                },
                 "ShipFrom": shipper,
-                "Service": {"Code": service_code},
+                "Service": {
+                    "Code": service_code,
+                    "Description": "UPS Ground" if service_code == "03" else "Custom Service"
+                },
                 "PaymentInformation": {
                     "ShipmentCharge": {
                         "Type": "01",
                         "BillShipper": {"AccountNumber": acct},
                     }
                 },
-                "Package": [{
-                    "Packaging": {"Code": "02"},
-                    **({"Dimensions": pkg_dims} if pkg_dims else {}),
-                    "PackageWeight": {
-                        "UnitOfMeasurement": {"Code": "LBS"},
-                        "Weight": kg_to_lb(total_weight_kg),
-                    },
-                }],
-            },
+                "Package": 
+                    {
+                        "Description": "Shipment Package",
+                        "Packaging": {
+                            "Code": "02",
+                            "Description": "Customer Supplied Package"
+                        },
+                        **({"Dimensions": pkg_dims} if pkg_dims else {}),
+                        "PackageWeight": {
+                            "UnitOfMeasurement": {"Code": "LBS", "Description": "Pounds"},
+                            "Weight": kg_to_lb(total_weight_kg),
+                        },
+                    }
+                },
             "LabelSpecification": label_spec,
         }
+        }
 
-        payload = {"ShipmentRequest": shipment}
+        payload = shipment
+
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "transId": uuid.uuid4().hex,
             "transactionSrc": "Saleor UPS Plugin",
+            "X-UPS-API-Feature": "validate",
         }
+
 
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         try:
@@ -1005,6 +976,8 @@ class UPSShippingPlugin(BasePlugin):
                     pass
 
         return {"shipment_id": shipment_id, "tracking_numbers": tracking_numbers, "labels": labels}
+
+
 
     # ----------------- Event helpers & hooks -----------------
     def _get_selected_method_id_from_order(self, order) -> Optional[str]:
@@ -1212,18 +1185,6 @@ class UPSShippingPlugin(BasePlugin):
                 # Create multiple shipments for different warehouses
                 shipment_results = self._create_shipments_for_warehouses(order, selected_method_id, snapshot)
 
-                # Store all shipment results
-                if hasattr(order, "store_value_in_private_metadata") and shipment_results:
-                    all_results = {
-                        'type': 'multi_warehouse',
-                        'shipments': shipment_results,
-                        'total_shipments': len(shipment_results)
-                    }
-                    order.store_value_in_private_metadata(items=[
-                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(all_results))
-                    ])
-                    order.save(update_fields=["private_metadata"])
-
                 # Create fulfillments for each warehouse
                 if shipment_results:
                     self._create_multi_warehouse_fulfillments(order, shipment_results, warehouse_groups)
@@ -1234,12 +1195,6 @@ class UPSShippingPlugin(BasePlugin):
                 # Single warehouse scenario
                 logger.info(f"UPS plugin: Creating single shipment for order {order.id} with method {selected_method_id}")
                 result = self.create_shipment(order, selected_method_id, label_format="PNG", snapshot_override=snapshot)
-
-                if hasattr(order, "store_value_in_private_metadata"):
-                    order.store_value_in_private_metadata(items=[
-                        (f"{self.PLUGIN_ID}.last_shipment_result", json.dumps(result))
-                    ])
-                    order.save(update_fields=["private_metadata"])
 
                 tracking_numbers = result.get("tracking_numbers", [])
                 if tracking_numbers:
