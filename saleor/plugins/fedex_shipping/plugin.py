@@ -115,6 +115,11 @@ class FedExShippingPlugin(BasePlugin):
             "help_text": "percentage you want calculated based on the orders subtotal. When this feature is used it will add the calculated amount to the Base Charge and/or Product Handling amount(s)",
             "label": "Percentage Charge",
         },
+        "minimum_charge": {
+            "type": ConfigurationTypeField.STRING,
+            "help_text": "This field offers a place to enter an amount that is the minimum amount for any order using this method",
+            "label": "Minimum Charge",
+        },
         # Origin data extracted from warehouse automatically
         "use_production": {
             "name": "use_production",
